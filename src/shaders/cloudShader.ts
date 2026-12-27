@@ -11,13 +11,16 @@ export const CLOUD_VERTEX_SHADER = /* glsl */ `
 
 /**
  * Procedural volumetric twilight cloud deck & froxel-style overhead atmospheric scattering.
- * Steps count scales cleanly with quality tier (uQuality: 0 = balanced 3-layer, 1 = ultra 6-step raymarch).
+ * Steps count scales cleanly with quality tier (uSteps: 3 balanced, 6 ultra).
  */
 export const CLOUD_FRAGMENT_SHADER = /* glsl */ `
   uniform float uTime;
   uniform float uBeat;
   uniform float uOverdrive;
   uniform float uSteps;
+  uniform vec3 uShadowColor;
+  uniform vec3 uRimColor;
+  uniform vec3 uSunGlowColor;
   varying vec2 vUv;
   varying vec3 vWorldPos;
 
@@ -70,14 +73,12 @@ export const CLOUD_FRAGMENT_SHADER = /* glsl */ `
     float alpha = clamp(density * 1.45 * mask, 0.0, 0.78);
     if (alpha < 0.01) discard;
 
-    vec3 shadowCol = vec3(0.11, 0.09, 0.20);
-    vec3 rimCol = mix(vec3(1.0, 0.58, 0.32), vec3(0.28, 0.90, 0.80), uOverdrive * 0.65);
-    vec3 sunGlow = vec3(1.0, 0.82, 0.54) * (0.45 + uBeat * 0.14);
+    vec3 sunGlow = uSunGlowColor * (0.42 + uBeat * 0.14);
 
     // Stronger sunset scatter toward the horizon sun direction (-Z)
     float sunFactor = smoothstep(-20.0, -145.0, vWorldPos.z);
-    vec3 col = mix(shadowCol, rimCol, clamp(lightAccum * 1.35, 0.0, 1.0));
-    col += sunGlow * sunFactor * density * 0.9;
+    vec3 col = mix(uShadowColor, uRimColor, clamp(lightAccum * 1.35, 0.0, 1.0));
+    col += sunGlow * sunFactor * density * 0.85;
 
     gl_FragColor = vec4(col, alpha);
   }

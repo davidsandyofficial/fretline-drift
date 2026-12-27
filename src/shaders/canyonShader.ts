@@ -2,6 +2,7 @@ export const CANYON_VERTEX_SHADER = /* glsl */ `
   uniform float uTime;
   uniform float uSpeed;
   uniform float uBeat;
+  uniform float uCurveY;
   varying float vElevation;
   varying float vDist;
   varying vec2 vWorldXZ;
@@ -11,7 +12,7 @@ export const CANYON_VERTEX_SHADER = /* glsl */ `
     vec3 pos = position;
     float absX = abs(pos.x);
 
-    float corridor = smoothstep(8.0, 22.0, absX);
+    float corridor = smoothstep(8.2, 22.5, absX);
     float zScroll = pos.z - uTime * uSpeed;
 
     float ridge1 = sin(zScroll * 0.055 + absX * 0.11) * cos(absX * 0.17 - zScroll * 0.03);
@@ -24,6 +25,9 @@ export const CANYON_VERTEX_SHADER = /* glsl */ `
     pos.y += peak - 5.2;
 
     vec4 worldPos = modelMatrix * vec4(pos, 1.0);
+    float d = max(0.0, -worldPos.z);
+    worldPos.y -= d * d * uCurveY;
+
     vElevation = pos.y + 5.2;
     vDist = -worldPos.z;
     vWorldXZ = vec2(worldPos.x, zScroll);
@@ -37,6 +41,9 @@ export const CANYON_FRAGMENT_SHADER = /* glsl */ `
   uniform float uTime;
   uniform float uBeat;
   uniform float uOverdrive;
+  uniform vec3 uRidgeColor;
+  uniform vec3 uHorizonMist;
+  uniform vec3 uBasinMist;
   varying float vElevation;
   varying float vDist;
   varying vec2 vWorldXZ;
@@ -47,7 +54,7 @@ export const CANYON_FRAGMENT_SHADER = /* glsl */ `
   }
 
   float gridLine(vec2 p, float spacing, float width) {
-    vec2 g = abs(fract(p / spacing - 0.5) - 0.5) / fwidth(p / spacing);
+    vec2 g = abs(fract(p / spacing - 0.5) - 0.5) / max(fwidth(p / spacing), vec2(0.0001));
     float line = min(g.x, g.y);
     return 1.0 - min(line / width, 1.0);
   }
@@ -55,33 +62,33 @@ export const CANYON_FRAGMENT_SHADER = /* glsl */ `
   void main() {
     float n = hash(floor(vWorldXZ * 1.4));
     vec3 baseCol = vec3(0.042, 0.052, 0.092) + n * 0.022;
-    vec3 midCol = vec3(0.16, 0.10, 0.19);
-    vec3 ridgeCol = mix(vec3(0.96, 0.58, 0.30), vec3(0.22, 0.86, 0.76), uOverdrive * 0.72);
+    vec3 midCol = mix(vec3(0.14, 0.10, 0.18), uBasinMist * 0.85, 0.45);
 
     float hNorm = clamp(vElevation / 20.0, 0.0, 1.0);
     float ao = smoothstep(0.0, 0.38, hNorm) * 0.65 + 0.35;
     vec3 col = mix(baseCol, midCol, smoothstep(0.06, 0.65, hNorm)) * ao;
 
-    // Subsurface scattering translucent backlight rim on upper canyon crests
+    // Subsurface scattering rim on upper crests
     vec3 viewDir = normalize(cameraPosition - vWorldPos);
     vec3 sunDir = normalize(vec3(0.0, 0.14, -1.0));
     float sss = pow(max(dot(-viewDir, sunDir), 0.0), 3.0) * smoothstep(0.32, 0.92, hNorm);
-    col += mix(vec3(1.0, 0.58, 0.30), vec3(0.32, 0.95, 0.86), uOverdrive * 0.6) * sss * 0.58;
+    col += uRidgeColor * sss * (0.52 + uOverdrive * 0.25);
 
-    float contour = abs(fract(vElevation * 0.38) - 0.5);
-    float contourMask = 1.0 - smoothstep(0.0, 0.08, contour);
-    float majorGrid = gridLine(vWorldXZ, 6.0, 1.35);
+    // Smooth anti-aliased elevation contours using fwidth
+    float cCoord = vElevation * 0.38;
+    float cDist = 0.5 - abs(fract(cCoord) - 0.5);
+    float cAA = max(fwidth(cCoord) * 1.4, 0.025);
+    float contourMask = 1.0 - smoothstep(0.0, cAA * 1.6, cDist);
+    float majorGrid = gridLine(vWorldXZ, 6.0, 1.25);
 
-    float glowIntensity = (contourMask * 0.42 + majorGrid * 0.26) * (0.65 + uBeat * 0.55);
-    col += ridgeCol * glowIntensity * smoothstep(0.02, 0.4, hNorm + 0.15);
+    float glowIntensity = (contourMask * 0.40 + majorGrid * 0.22) * (0.65 + uBeat * 0.50);
+    col += uRidgeColor * glowIntensity * smoothstep(0.02, 0.4, hNorm + 0.15);
 
-    // Technique 2: Layered exponential + height-based atmospheric scattering fog
+    // Layered exponential + height-based atmospheric scattering fog
     float expFog = 1.0 - exp(-max(0.0, vDist) * 0.0115);
     float heightDensity = exp(-max(0.0, vWorldPos.y + 4.0) * 0.16);
     float layeredFog = clamp(expFog * (0.55 + heightDensity * 0.9), 0.0, 1.0);
-    vec3 basinMist = vec3(0.28, 0.16, 0.28);
-    vec3 horizonMist = mix(vec3(0.76, 0.38, 0.24), vec3(0.24, 0.78, 0.72), uOverdrive * 0.38);
-    vec3 fogColor = mix(horizonMist, basinMist, heightDensity * 0.65);
+    vec3 fogColor = mix(uHorizonMist, uBasinMist, heightDensity * 0.65);
     col = mix(col, fogColor, layeredFog);
 
     gl_FragColor = vec4(col, 1.0);

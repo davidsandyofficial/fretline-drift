@@ -6,8 +6,7 @@ interface PropPair {
 }
 
 /**
- * Technique 3: THREE.LOD-managed floating canyon pillars & harmonic gateway arches.
- * High detail near camera, simplified mid-distance, minimal silhouette far away.
+ * THREE.LOD-managed floating canyon pillars with biome-reactive glowing caps.
  */
 export class SceneryLOD {
   private group = new THREE.Group();
@@ -16,8 +15,10 @@ export class SceneryLOD {
   private spacing = 18;
   private materials: THREE.Material[] = [];
   private geometries: THREE.BufferGeometry[] = [];
+  private scene: THREE.Scene;
 
   constructor(scene: THREE.Scene, atlasTex: THREE.Texture) {
+    this.scene = scene;
     const pillarMat = new THREE.MeshStandardMaterial({
       map: atlasTex,
       color: 0x3b3552,
@@ -34,7 +35,7 @@ export class SceneryLOD {
     const simpleMat = new THREE.MeshBasicMaterial({ color: 0x241f35 });
     this.materials.push(pillarMat, capMat, simpleMat);
 
-    // Level 0 (near): beveled column + glowing harmonic inlay cap + arch brace
+    // Level 0 (near): beveled column + glowing harmonic inlay cap
     const hiGeo = new THREE.CylinderGeometry(0.42, 0.58, 12, 8);
     const capGeo = new THREE.BoxGeometry(1.15, 0.32, 1.15);
     // Level 1 (mid): 4-sided low-poly prism
@@ -48,7 +49,6 @@ export class SceneryLOD {
       for (const side of [-1, 1]) {
         const lod = new THREE.LOD();
 
-        // LOD 0: detailed near prop
         const hiGroup = new THREE.Group();
         const col = new THREE.Mesh(hiGeo, pillarMat);
         col.castShadow = true;
@@ -58,11 +58,9 @@ export class SceneryLOD {
         hiGroup.add(col, cap);
         lod.addLevel(hiGroup, 0);
 
-        // LOD 1: mid-distance simplified column
         const midMesh = new THREE.Mesh(midGeo, pillarMat);
         lod.addLevel(midMesh, 42);
 
-        // LOD 2: distant silhouette
         const lowMesh = new THREE.Mesh(lowGeo, simpleMat);
         lod.addLevel(lowMesh, 88);
 
@@ -75,9 +73,18 @@ export class SceneryLOD {
     scene.add(this.group);
   }
 
+  public setBiomeColors(capHex: number, pillarTintHex?: number): void {
+    const capMat = this.materials[1] as THREE.MeshStandardMaterial;
+    capMat.color.setHex(capHex);
+    capMat.emissive.setHex(capHex);
+    if (pillarTintHex !== undefined) {
+      const pillarMat = this.materials[0] as THREE.MeshStandardMaterial;
+      pillarMat.color.setHex(pillarTintHex);
+    }
+  }
+
   public update(dt: number, speed: number, overdrive: number, camera: THREE.Camera): void {
     const capMat = this.materials[1] as THREE.MeshStandardMaterial;
-    capMat.emissive.setHex(overdrive > 0.4 ? 0x38d9c0 : 0xf4a261);
     capMat.emissiveIntensity = 0.85 + overdrive * 0.9;
 
     const maxBehind = 16;
@@ -93,6 +100,7 @@ export class SceneryLOD {
   }
 
   public dispose(): void {
+    this.scene.remove(this.group);
     this.geometries.forEach((g) => g.dispose());
     this.materials.forEach((m) => m.dispose());
   }

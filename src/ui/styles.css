@@ -22,7 +22,7 @@
   --sml-amber: #f4a261;
   --sml-gold: #ffe49e;
   --sml-teal: #38d9c0;
-  --sml-coral: #f05d5e;
+  --sml-coral: #ff295d;
   --sml-text: #f4efe6;
   --sml-muted: rgba(244, 239, 230, 0.68);
 
@@ -61,7 +61,7 @@
   padding: max(12px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) 10px max(14px, env(safe-area-inset-left));
   pointer-events: none;
   z-index: 20;
-  gap: 12px;
+  gap: 10px;
 }
 
 .sml-game-brand-group {
@@ -106,7 +106,7 @@
 .sml-game-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   pointer-events: auto;
 }
 
@@ -116,7 +116,7 @@
   justify-content: center;
   gap: 6px;
   height: 34px;
-  padding: 0 12px;
+  padding: 0 11px;
   border-radius: 999px;
   border: 1px solid var(--sml-border-subtle);
   background: var(--sml-surface);
@@ -154,8 +154,8 @@
 
 .sml-game-score-panel {
   position: absolute;
-  top: 58px;
-  left: 18px;
+  top: 56px;
+  left: 16px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -195,10 +195,32 @@
   color: #b7fff3;
 }
 
+.sml-game-target-pill {
+  display: none;
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 228, 158, 0.36);
+  background: rgba(9, 13, 22, 0.62);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  color: var(--sml-gold);
+  letter-spacing: 0.06em;
+}
+.sml-game-target-pill[data-show='true'] {
+  display: inline-block;
+}
+.sml-game-target-pill[data-beaten='true'] {
+  border-color: var(--sml-teal);
+  color: #b7fff3;
+  background: rgba(56, 217, 192, 0.2);
+}
+
 .sml-game-timer-panel {
   position: absolute;
-  top: 58px;
-  right: 18px;
+  top: 56px;
+  right: 16px;
   text-align: right;
   font-family: 'JetBrains Mono', monospace;
 }
@@ -306,6 +328,9 @@
   letter-spacing: 0.12em;
   text-transform: uppercase;
   cursor: pointer;
+  touch-action: manipulation;
+  min-height: 44px;
+  min-width: 132px;
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   transition: transform 0.1s ease, background 0.16s ease, border-color 0.16s ease;
@@ -327,9 +352,10 @@
   position: absolute;
   inset: 0;
   display: flex;
-  align-items: center;
+  align-items: safe center;
   justify-content: center;
-  padding: 24px;
+  padding: 16px;
+  overflow-y: auto;
   z-index: 30;
   background: radial-gradient(circle at 50% 42%, rgba(9, 13, 22, 0.18), rgba(9, 13, 22, 0.76));
 }
@@ -339,8 +365,10 @@
 }
 
 .sml-game-panel {
-  width: min(460px, 100%);
-  padding: 28px 26px 24px;
+  width: min(440px, 100%);
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+  padding: 24px 22px 20px;
   border-radius: 18px;
   background: var(--sml-surface-strong);
   border: 1px solid var(--sml-border);
@@ -349,7 +377,7 @@
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
 }
 
 .sml-game-kicker {
@@ -360,11 +388,28 @@
   text-transform: uppercase;
   color: var(--sml-amber);
   margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sml-game-best-badge {
+  display: none;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(56, 217, 192, 0.22);
+  border: 1px solid var(--sml-teal);
+  color: #b7fff3;
+  font-size: 9px;
+  letter-spacing: 0.1em;
+}
+.sml-game-best-badge[data-show='true'] {
+  display: inline-block;
 }
 
 .sml-game-title {
-  margin: 4px 0 6px;
-  font-size: clamp(32px, 6vw, 44px);
+  margin: 4px 0 4px;
+  font-size: clamp(30px, 5.8vw, 42px);
   font-weight: 700;
   line-height: 1.02;
   letter-spacing: -0.02em;
@@ -373,21 +418,21 @@
 
 .sml-game-subtitle {
   margin: 0;
-  font-size: 14px;
-  line-height: 1.48;
+  font-size: 13.5px;
+  line-height: 1.45;
   color: var(--sml-muted);
 }
 
 .sml-game-config-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 10px;
+  gap: 8px;
 }
 
 .sml-game-field {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
 }
 
 .sml-game-label {
@@ -402,7 +447,7 @@
   appearance: none;
   -webkit-appearance: none;
   width: 100%;
-  padding: 9px 10px;
+  padding: 8px 10px;
   border-radius: 8px;
   border: 1px solid var(--sml-border-subtle);
   background: rgba(255, 255, 255, 0.06);
@@ -423,6 +468,50 @@
   color: #f4efe6;
 }
 
+/* Collapsible Options Drawer */
+.sml-game-options {
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.03);
+  overflow: hidden;
+}
+
+.sml-game-options-summary {
+  padding: 9px 12px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--sml-muted);
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.sml-game-options-summary::-webkit-details-marker {
+  display: none;
+}
+
+.sml-game-options-summary::after {
+  content: '+';
+  font-size: 14px;
+  color: var(--sml-amber);
+}
+
+.sml-game-options[open] .sml-game-options-summary::after {
+  content: '−';
+}
+
+.sml-game-options-body {
+  padding: 2px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
 .sml-game-primary-btn {
   width: 100%;
   padding: 13px 18px;
@@ -433,7 +522,7 @@
   font-family: 'Space Grotesk', system-ui, sans-serif;
   font-size: 15px;
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
   cursor: pointer;
   transition: transform 0.14s ease, box-shadow 0.18s ease;
@@ -500,7 +589,7 @@
 
 .sml-game-grade-badge {
   font-family: 'JetBrains Mono', monospace;
-  font-size: 46px;
+  font-size: 44px;
   font-weight: 700;
   line-height: 1;
   color: var(--sml-gold);
@@ -510,11 +599,11 @@
 .sml-game-stats-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
-  gap: 10px;
+  gap: 8px;
 }
 
 .sml-game-stat-box {
-  padding: 11px 12px;
+  padding: 10px 11px;
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid rgba(255, 255, 255, 0.08);
@@ -529,11 +618,34 @@
 }
 
 .sml-game-stat-value {
-  margin-top: 3px;
+  margin-top: 2px;
   font-family: 'JetBrains Mono', monospace;
   font-size: 20px;
   font-weight: 700;
   color: var(--sml-text);
+}
+
+.sml-game-stat-sub {
+  margin-top: 2px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  color: var(--sml-amber);
+}
+
+/* ---------- Context Lost Overlay ---------- */
+.sml-game-context-lost {
+  position: absolute;
+  inset: 0;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  background: rgba(9, 13, 22, 0.88);
+  z-index: 60;
+  padding: 24px;
+}
+.sml-game-context-lost[data-show='true'] {
+  display: flex;
 }
 
 /* ---------- Footer & Embed Attribution ---------- */
@@ -575,6 +687,11 @@
   padding: 10px 12px;
 }
 
+.sml-game-root[data-embed='true'] .sml-game-panel {
+  padding: 18px 18px 16px;
+  gap: 11px;
+}
+
 .sml-game-root[data-embed='true'] .sml-game-footer {
   bottom: 8px;
   right: 12px;
@@ -606,23 +723,6 @@
   transform: translateX(-50%) translateY(0);
 }
 
-@media (max-width: 560px) {
-  .sml-game-panel {
-    padding: 22px 18px 20px;
-  }
-  .sml-game-config-grid {
-    gap: 8px;
-  }
-  .sml-game-footer {
-    bottom: 6px;
-    right: 10px;
-    font-size: 10px;
-  }
-  .sml-game-bottom-hud {
-    bottom: 30px;
-  }
-}
-
 .sml-game-toggle-row {
   display: flex;
   align-items: center;
@@ -640,8 +740,111 @@
 .sml-game-install-btn[data-hidden='true'] {
   display: none !important;
 }
-.sml-game-strum-btn {
-  touch-action: manipulation;
-  min-height: 44px;
-  min-width: 132px;
+
+.sml-game-section-pill {
+  display: inline-block;
+  margin-top: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(9, 13, 22, 0.62);
+  color: var(--sml-gold);
+  font-size: 10px;
+  letter-spacing: 0.12em;
+}
+
+.sml-game-banner {
+  position: absolute;
+  top: 15%;
+  left: 50%;
+  transform: translateX(-50%) translateY(-8px) scale(0.95);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: clamp(14px, 2.6vw, 20px);
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  padding: 6px 16px;
+  border-radius: 999px;
+  background: rgba(9, 13, 22, 0.58);
+  border: 1px solid rgba(255, 228, 158, 0.45);
+  color: var(--sml-gold);
+  opacity: 0;
+  pointer-events: none;
+  text-shadow: 0 2px 14px rgba(0, 0, 0, 0.75);
+  transition: opacity 0.22s ease, transform 0.22s ease;
+}
+.sml-game-banner[data-show='true'] {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0) scale(1);
+}
+
+.sml-game-timing {
+  position: absolute;
+  top: 24%;
+  left: 50%;
+  transform: translateX(-50%) scale(0.92);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: clamp(16px, 2.8vw, 22px);
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  opacity: 0;
+  pointer-events: none;
+  text-shadow: 0 2px 14px rgba(0, 0, 0, 0.85);
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+.sml-game-timing[data-show='true'] {
+  opacity: 1;
+  transform: translateX(-50%) scale(1.0);
+}
+.sml-game-timing[data-grade='PERFECT'] { color: #ffe49e; }
+.sml-game-timing[data-grade='ACTIVE!'] { color: #56ffe2; }
+.sml-game-timing[data-grade='GREAT'] { color: #38d9c0; }
+.sml-game-timing[data-grade='CLOSE!'] { color: #7af0ff; }
+.sml-game-timing[data-grade='GOOD'] { color: #9ec5ff; }
+.sml-game-timing[data-grade='MISS'] { color: #ff295d; }
+
+.sml-game-timing-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  text-align: center;
+}
+
+@media (max-width: 560px) {
+  .sml-game-panel {
+    padding: 20px 16px 18px;
+  }
+  .sml-game-config-grid {
+    gap: 6px;
+  }
+  .sml-game-footer {
+    bottom: 6px;
+    right: 10px;
+    font-size: 10px;
+  }
+  .sml-game-bottom-hud {
+    bottom: 30px;
+  }
+}
+
+@media (max-width: 420px) {
+  .sml-game-topbar-extra {
+    display: none !important;
+  }
+}
+
+@media (max-height: 680px) {
+  .sml-game-panel {
+    padding: 16px 16px 14px;
+    gap: 10px;
+  }
+  .sml-game-title {
+    font-size: 28px;
+  }
 }

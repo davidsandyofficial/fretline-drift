@@ -3,7 +3,7 @@ import { CSM } from 'three/examples/jsm/csm/CSM.js';
 import type { QualityTier } from '../types';
 
 /**
- * Technique 6: Cascaded Shadow Maps (CSM) manager.
+ * Cascaded Shadow Maps (CSM) manager.
  * Uses 2 sharp cascades on Ultra tier (near-field pick/rails + far-field chord gates),
  * with automatic graceful fallback to single PCFSoftShadowMap on Balanced/Low tiers.
  */
@@ -13,6 +13,7 @@ export class ShadowRig {
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private lightDir = new THREE.Vector3(-0.22, -0.78, 0.58).normalize();
+  private currentColor = 0xffb56e;
 
   constructor(scene: THREE.Scene, camera: THREE.PerspectiveCamera, tier: QualityTier) {
     this.scene = scene;
@@ -39,16 +40,15 @@ export class ShadowRig {
           shadowBias: -0.0005,
         });
         for (const l of this.csm.lights) {
-          l.color.setHex(0xffb56e);
+          l.color.setHex(this.currentColor);
         }
         return;
       } catch {
-        // Fallback cleanly to single directional shadow light if CSM fails on any GPU
         this.csm = null;
       }
     }
 
-    const light = new THREE.DirectionalLight(0xffb56e, 2.35);
+    const light = new THREE.DirectionalLight(this.currentColor, 2.35);
     light.position.set(6, 22, -38);
     light.castShadow = tier !== 'low';
     const mapSize = tier === 'low' ? 512 : 1024;
@@ -64,6 +64,18 @@ export class ShadowRig {
     light.shadow.radius = 2.6;
     this.scene.add(light);
     this.singleLight = light;
+  }
+
+  public setColor(hex: number): void {
+    this.currentColor = hex;
+    if (this.csm) {
+      for (const l of this.csm.lights) {
+        l.color.setHex(hex);
+      }
+    }
+    if (this.singleLight) {
+      this.singleLight.color.setHex(hex);
+    }
   }
 
   public update(): void {

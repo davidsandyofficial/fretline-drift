@@ -11,36 +11,57 @@ export const SKY_FRAGMENT_SHADER = /* glsl */ `
   uniform float uTime;
   uniform float uBeat;
   uniform float uOverdrive;
+  uniform float uScattering;
   uniform vec3 uSunDir;
+  uniform vec3 uZenith;
+  uniform vec3 uMidSky;
+  uniform vec3 uHorizon;
+  uniform vec3 uSunColor;
   varying vec3 vWorldPosition;
 
   float hash(vec2 p) {
     return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
   }
 
+  // Henyey-Greenstein Mie forward-scattering phase function
+  float hgPhase(float cosTheta, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * 3.14159265 * pow(max(0.001, 1.0 + g2 - 2.0 * g * cosTheta), 1.5));
+  }
+
   void main() {
     vec3 dir = normalize(vWorldPosition);
     float y = clamp(dir.y, 0.0, 1.0);
 
-    // Twilight synth canyon palette: deep slate-indigo zenith -> warm copper-amber horizon
-    vec3 zenith = vec3(0.035, 0.052, 0.095);
-    vec3 midSky = vec3(0.145, 0.105, 0.215);
-    vec3 horizon = mix(vec3(0.84, 0.39, 0.24), vec3(0.95, 0.62, 0.28), uOverdrive * 0.65);
+    vec3 col = mix(uHorizon, uMidSky, smoothstep(0.0, 0.28, y));
+    col = mix(col, uZenith, smoothstep(0.20, 0.80, y));
 
-    vec3 col = mix(horizon, midSky, smoothstep(0.0, 0.30, y));
-    col = mix(col, zenith, smoothstep(0.22, 0.82, y));
-
-    // Atmospheric sun glow & subtle horizontal synth-wave scan slices inside sun disk
     vec3 sunDir = normalize(uSunDir);
-    float sunDot = max(dot(dir, sunDir), 0.0);
-    float sunHalo = pow(sunDot, 10.0) * (0.45 + uBeat * 0.14);
-    float sunCore = smoothstep(0.990, 0.9965, sunDot);
-    float sunSlice = step(0.18 + 0.08 * sin(uTime * 1.4), fract(dir.y * 42.0 - 0.15));
+    float sunDot = dot(dir, sunDir);
+    float sunDotClamped = max(sunDot, 0.0);
+
+    // Lightweight Rayleigh + Henyey-Greenstein Mie atmospheric scattering on Balanced/Ultra
+    if (uScattering > 0.01) {
+      float zenithOptical = pow(1.0 - y, 2.2);
+      vec3 rayleigh = mix(uMidSky, uHorizon, zenithOptical) * (0.28 * zenithOptical);
+      float mie = hgPhase(sunDot, 0.76) * (0.34 + uBeat * 0.06 + uOverdrive * 0.14);
+      col += (rayleigh + uSunColor * mie) * uScattering * smoothstep(-0.08, 0.06, dir.y);
+    }
+
+    // Atmospheric sun glow & smooth fwidth anti-aliased horizontal scan slices inside sun disk
+    float sunHalo = pow(sunDotClamped, 9.0) * (0.46 + uBeat * 0.15 + uOverdrive * 0.22);
+    float sunCore = smoothstep(0.989, 0.9965, sunDotClamped);
+
+    float sliceCoord = dir.y * 42.0 - 0.15;
+    float sliceFrac = fract(sliceCoord);
+    float sliceEdge = 0.18 + 0.06 * sin(uTime * 1.4);
+    float sliceAA = max(fwidth(sliceCoord) * 1.25, 0.018);
+    float sunSlice = smoothstep(sliceEdge - sliceAA, sliceEdge + sliceAA, sliceFrac);
     float diskMask = mix(1.0, sunSlice, smoothstep(0.18, 0.04, dir.y));
 
-    vec3 sunColor = mix(vec3(1.0, 0.56, 0.28), vec3(1.0, 0.91, 0.64), smoothstep(0.05, 0.22, dir.y));
-    col += sunColor * sunHalo * 0.85;
-    col = mix(col, sunColor * (1.25 + uBeat * 0.15), sunCore * diskMask);
+    vec3 coreCol = mix(uHorizon, uSunColor, smoothstep(0.03, 0.22, dir.y));
+    col += coreCol * sunHalo * 0.88;
+    col = mix(col, coreCol * (1.35 + uBeat * 0.20), sunCore * diskMask);
 
     // Subtle stars in upper twilight sky
     vec2 starUv = dir.xz / (y + 0.35) * 90.0;
@@ -53,15 +74,14 @@ export const SKY_FRAGMENT_SHADER = /* glsl */ `
       col += vec3(0.95, 0.92, 0.86) * star * twinkle * 0.85;
     }
 
-    // Subtle overdrive teal aurora tint in upper sky
-    if (uOverdrive > 0.01) {
-      float band = sin(dir.x * 6.0 + uTime * 0.9) * cos(dir.z * 4.0 - uTime * 0.6);
-      col += vec3(0.12, 0.78, 0.68) * max(band, 0.0) * smoothstep(0.15, 0.55, y) * 0.16 * uOverdrive;
-    }
+    // Undulating aurora ribbons responding to overdrive & beat
+    float band = sin(dir.x * 5.8 + uTime * 0.72) * cos(dir.z * 3.9 - uTime * 0.48);
+    float auroraAmp = 0.07 + uOverdrive * 0.16 + uBeat * 0.04;
+    col += uSunColor * max(band, 0.0) * smoothstep(0.14, 0.58, y) * auroraAmp;
 
-    // Horizon mist blend below equator
-    float below = smoothstep(0.04, -0.06, dir.y);
-    col = mix(col, vec3(0.08, 0.07, 0.12), below);
+    // Seamless horizon mist transition below dir.y = 0 (eliminates dark seam)
+    float below = smoothstep(0.02, -0.14, dir.y);
+    col = mix(col, uHorizon * 0.82, below);
 
     gl_FragColor = vec4(col, 1.0);
   }

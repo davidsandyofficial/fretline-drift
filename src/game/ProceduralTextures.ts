@@ -8,6 +8,7 @@ export interface ProceduralTextureSet {
   deckLightmap: THREE.CanvasTexture;
   atlasTex: THREE.CanvasTexture;
   stringNormal: THREE.CanvasTexture;
+  softDotTex: THREE.CanvasTexture;
   envMap: THREE.Texture;
   dispose: () => void;
 }
@@ -19,14 +20,17 @@ function hash2d(x: number, y: number): number {
 
 /**
  * Generates offscreen procedural PBR textures:
- * - Deck noise, normal, roughness, AO
- * - Pre-baked ambient/bounce twilight lightmap (deckLightmap)
- * - Packed 2-quadrant detail texture atlas (atlasTex) for LOD pillars/props
+ * - Luthier fret deck: longitudinal ebony/rosewood grain, brushed-nickel fret wires, subtle pearloid diamond inlays
+ * - 4x anisotropy on scrolling deck maps
+ * - Neutral twilight deckLightmap
+ * - Packed 2-quadrant detail texture atlas for LOD pillars
  * - Helical wound-string normal map
+ * - Soft radial 32x32 spark/bokeh sprite texture (no square pixels!)
  * - Twilight HDRI-style equirectangular PMREM environment map
  */
 export function createProceduralTextures(renderer: THREE.WebGLRenderer): ProceduralTextureSet {
   const size = 256;
+  const maxAniso = Math.min(4, renderer.capabilities.getMaxAnisotropy());
 
   const height = new Float32Array(size * size);
   for (let y = 0; y < size; y++) {
@@ -34,12 +38,14 @@ export function createProceduralTextures(renderer: THREE.WebGLRenderer): Procedu
       const u = x / size;
       const v = y / size;
       const laneFrac = (u * 6) % 1;
-      const groove = Math.exp(-Math.pow((laneFrac - 0.5) * 6.5, 2)) * 0.48;
-      const streak = (hash2d(Math.floor(u * size), Math.floor(v * 24)) - 0.5) * 0.16;
-      const grit = (hash2d(x * 1.3, y * 1.3) - 0.5) * 0.12;
+      const groove = Math.exp(-Math.pow((laneFrac - 0.5) * 6.5, 2)) * 0.44;
+      // Longitudinal ebony/rosewood wood grain fibers
+      const grain = Math.sin(u * 140 + Math.sin(v * 18) * 1.4) * 0.08;
+      const streak = (hash2d(Math.floor(u * size), Math.floor(v * 20)) - 0.5) * 0.14;
+      // Raised brushed-nickel fret wires at v = 0, 0.25, 0.5, 0.75
       const fretDist = Math.abs(((v * 4) % 1) - 0.5);
-      const fretSeam = fretDist > 0.46 ? -0.35 : 0.0;
-      height[y * size + x] = 0.55 - groove + streak + grit + fretSeam;
+      const isFretWire = fretDist > 0.478;
+      height[y * size + x] = 0.55 - groove + grain + streak + (isFretWire ? 0.42 : 0.0);
     }
   }
 
@@ -77,36 +83,55 @@ export function createProceduralTextures(renderer: THREE.WebGLRenderer): Procedu
       const v = y / size;
       const h = height[y * size + x];
       const laneFrac = (u * 6) % 1;
-      const isRail = u < 0.025 || u > 0.975 || Math.abs(laneFrac - 0.0) < 0.035;
-      const isCenterStrip = Math.abs(laneFrac - 0.5) < 0.08;
+      const fretDist = Math.abs(((v * 4) % 1) - 0.5);
+      const isFretWire = fretDist > 0.478;
+      const isRail = u < 0.025 || u > 0.975 || laneFrac < 0.032;
 
-      const baseLum = Math.max(8, Math.min(54, Math.round(18 + h * 26 + (isCenterStrip ? 14 : 0))));
-      aImg.data[idx] = baseLum;
-      aImg.data[idx + 1] = Math.round(baseLum * 1.06);
-      aImg.data[idx + 2] = Math.round(baseLum * 1.38 + (isRail ? 24 : 0));
+      // Subtle pearloid diamond fret inlay down deck center on alternating frets
+      const cx = Math.abs(u - 0.5);
+      const cy = Math.abs(((v * 2) % 1) - 0.5);
+      const isDiamondInlay = (cx * 3.8 + cy * 1.45) < 0.11;
+
+      if (isFretWire) {
+        // Brushed nickel fret wire
+        aImg.data[idx] = 148;
+        aImg.data[idx + 1] = 152;
+        aImg.data[idx + 2] = 166;
+      } else if (isDiamondInlay) {
+        // Subtle pearloid inlay
+        aImg.data[idx] = 175;
+        aImg.data[idx + 1] = 182;
+        aImg.data[idx + 2] = 196;
+      } else {
+        // Dark ebony/rosewood composite grain
+        const baseLum = Math.max(10, Math.min(46, Math.round(16 + h * 24)));
+        aImg.data[idx] = Math.round(baseLum * 1.12);
+        aImg.data[idx + 1] = Math.round(baseLum * 0.96);
+        aImg.data[idx + 2] = Math.round(baseLum * 1.24 + (isRail ? 18 : 0));
+      }
       aImg.data[idx + 3] = 255;
 
-      const dx = (sampleH(x + 1, y) - sampleH(x - 1, y)) * 2.6;
-      const dy = (sampleH(x, y + 1) - sampleH(x, y - 1)) * 2.6;
+      const dx = (sampleH(x + 1, y) - sampleH(x - 1, y)) * 2.8;
+      const dy = (sampleH(x, y + 1) - sampleH(x, y - 1)) * 2.8;
       const invLen = 1 / Math.sqrt(dx * dx + dy * dy + 1);
       nImg.data[idx] = Math.round((-dx * invLen * 0.5 + 0.5) * 255);
       nImg.data[idx + 1] = Math.round((-dy * invLen * 0.5 + 0.5) * 255);
       nImg.data[idx + 2] = Math.round((invLen * 0.5 + 0.5) * 255);
       nImg.data[idx + 3] = 255;
 
-      const noiseR = (hash2d(x * 0.7, y * 0.7) - 0.5) * 28;
-      const roughVal = isRail || isCenterStrip
-        ? Math.max(24, Math.min(90, 44 + noiseR))
-        : Math.max(135, Math.min(238, 195 + noiseR));
+      const noiseR = (hash2d(x * 0.7, y * 0.7) - 0.5) * 22;
+      const roughVal = isFretWire || isDiamondInlay || isRail
+        ? Math.max(22, Math.min(72, 38 + noiseR))
+        : Math.max(138, Math.min(232, 188 + noiseR));
       rImg.data[idx] = roughVal;
       rImg.data[idx + 1] = roughVal;
       rImg.data[idx + 2] = roughVal;
       rImg.data[idx + 3] = 255;
 
       const edgeAO = Math.min(1, Math.min(u, 1 - u) * 14);
-      const fretAO = Math.abs(((v * 4) % 1) - 0.5) > 0.45 ? 0.58 : 1.0;
-      const laneAO = 0.72 + Math.abs(laneFrac - 0.5) * 0.56;
-      const aoVal = Math.max(70, Math.min(255, Math.round(255 * (0.45 + 0.55 * edgeAO) * fretAO * Math.min(1, laneAO))));
+      const fretAO = fretDist > 0.44 && !isFretWire ? 0.62 : 1.0;
+      const laneAO = 0.76 + Math.abs(laneFrac - 0.5) * 0.48;
+      const aoVal = Math.max(78, Math.min(255, Math.round(255 * (0.48 + 0.52 * edgeAO) * fretAO * Math.min(1, laneAO))));
       aoImg.data[idx] = aoVal;
       aoImg.data[idx + 1] = aoVal;
       aoImg.data[idx + 2] = aoVal;
@@ -119,38 +144,39 @@ export function createProceduralTextures(renderer: THREE.WebGLRenderer): Procedu
   rCtx.putImageData(rImg, 0, 0);
   aoCtx.putImageData(aoImg, 0, 0);
 
-  const makeRepeat = (canvas: HTMLCanvasElement, rx: number, ry: number, srgb = false) => {
+  const makeRepeat = (canvas: HTMLCanvasElement, rx: number, ry: number, srgb = false, aniso = 1) => {
     const tex = new THREE.CanvasTexture(canvas);
     tex.wrapS = THREE.RepeatWrapping;
     tex.wrapT = THREE.RepeatWrapping;
     tex.repeat.set(rx, ry);
+    tex.anisotropy = aniso;
     if (srgb) tex.colorSpace = THREE.SRGBColorSpace;
     tex.needsUpdate = true;
     return tex;
   };
 
-  const deckAlbedo = makeRepeat(albedoCanvas, 1, 8, true);
-  const deckNormal = makeRepeat(normalCanvas, 1, 8);
-  const deckRoughness = makeRepeat(roughCanvas, 1, 8);
-  const deckAO = makeRepeat(aoCanvas, 1, 8);
+  const deckAlbedo = makeRepeat(albedoCanvas, 1, 8, true, maxAniso);
+  const deckNormal = makeRepeat(normalCanvas, 1, 8, false, maxAniso);
+  const deckRoughness = makeRepeat(roughCanvas, 1, 8, false, maxAniso);
+  const deckAO = makeRepeat(aoCanvas, 1, 8, false, maxAniso);
 
-  // Pre-baked ambient/bounce twilight lightmap for the static highway deck
+  // Neutral twilight baked ambient/bounce lightmap so all biome modes tint cleanly
   const lmCanvas = document.createElement('canvas');
   lmCanvas.width = 128;
   lmCanvas.height = 128;
   const lmCtx = lmCanvas.getContext('2d')!;
   const lmGrad = lmCtx.createLinearGradient(0, 0, 128, 0);
-  lmGrad.addColorStop(0.0, '#181426');
-  lmGrad.addColorStop(0.22, '#6c4938');
-  lmGrad.addColorStop(0.5, '#99c4c2');
-  lmGrad.addColorStop(0.78, '#6c4938');
-  lmGrad.addColorStop(1.0, '#181426');
+  lmGrad.addColorStop(0.0, '#181822');
+  lmGrad.addColorStop(0.24, '#5a5a6e');
+  lmGrad.addColorStop(0.5, '#9ea4b8');
+  lmGrad.addColorStop(0.76, '#5a5a6e');
+  lmGrad.addColorStop(1.0, '#181822');
   lmCtx.fillStyle = lmGrad;
   lmCtx.fillRect(0, 0, 128, 128);
   const deckLightmap = new THREE.CanvasTexture(lmCanvas);
   deckLightmap.colorSpace = THREE.SRGBColorSpace;
 
-  // Packed 2-quadrant procedural detail texture atlas (pillar composite + weathered rock)
+  // Packed 2-quadrant procedural detail texture atlas
   const atlasCanvas = document.createElement('canvas');
   atlasCanvas.width = 256;
   atlasCanvas.height = 128;
@@ -190,7 +216,20 @@ export function createProceduralTextures(renderer: THREE.WebGLRenderer): Procedu
   sCtx.putImageData(sImg, 0, 0);
   const stringNormal = makeRepeat(sCanvas, 1, 42);
 
-  // Procedural HDRI Twilight Equirectangular Environment Map via PMREMGenerator
+  // Soft 32x32 radial sprite texture for sparks & foreground bokeh orbs
+  const dotCanvas = document.createElement('canvas');
+  dotCanvas.width = 32;
+  dotCanvas.height = 32;
+  const dCtx = dotCanvas.getContext('2d')!;
+  const dg = dCtx.createRadialGradient(16, 16, 1, 16, 16, 16);
+  dg.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
+  dg.addColorStop(0.32, 'rgba(255, 255, 255, 0.72)');
+  dg.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+  dCtx.fillStyle = dg;
+  dCtx.fillRect(0, 0, 32, 32);
+  const softDotTex = new THREE.CanvasTexture(dotCanvas);
+
+  // Neutral-warm twilight HDRI equirectangular environment map
   const envCanvas = document.createElement('canvas');
   envCanvas.width = 512;
   envCanvas.height = 256;
@@ -236,6 +275,7 @@ export function createProceduralTextures(renderer: THREE.WebGLRenderer): Procedu
     deckLightmap,
     atlasTex,
     stringNormal,
+    softDotTex,
     envMap,
     dispose: () => {
       deckAlbedo.dispose();
@@ -245,6 +285,7 @@ export function createProceduralTextures(renderer: THREE.WebGLRenderer): Procedu
       deckLightmap.dispose();
       atlasTex.dispose();
       stringNormal.dispose();
+      softDotTex.dispose();
       envMap.dispose();
     },
   };

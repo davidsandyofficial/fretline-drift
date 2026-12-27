@@ -1,4 +1,4 @@
-import type { BpmTier, MusicalKey, MusicalMode } from '../types';
+import type { BpmTier, MusicalKey, MusicalMode, SongSection } from '../types';
 
 const KEY_TO_MIDI: Record<MusicalKey, number> = {
   C: 48, // C3
@@ -15,7 +15,6 @@ const MODE_INTERVALS: Record<MusicalMode, number[]> = {
   Dorian: [0, 2, 3, 5, 7, 9, 10],
 };
 
-// Classic atmospheric 4-bar chord progressions (0-indexed scale degrees)
 const PROGRESSIONS: Record<MusicalMode, number[]> = {
   Major: [0, 4, 5, 3], // I - V - vi - IV
   Minor: [0, 5, 2, 6], // i - VI - III - VII
@@ -28,8 +27,14 @@ function midiToFreq(midi: number): number {
 
 /**
  * 100% procedural Web Audio API music engine.
- * Generates warm ambient worship/indie pads, kick/hat pulses,
- * plucked guitar-like arpeggio notes, chord swells, and miss cues live.
+ * Features:
+ * - Shared cached white-noise buffer (zero per-hit allocation)
+ * - Stereo string panning (-0.60 low E to +0.60 high e)
+ * - 12ms pick transient + acoustic body resonance (110Hz / 240Hz)
+ * - 2nd-harmonic shimmer at combo >= 12 or Overdrive
+ * - Procedural 1.6s stereo ConvolverNode reverb bus (wet ~0.20)
+ * - Gentle 32Hz high-pass before master compressor
+ * - Section-aware groove dynamics + riser/dodge/milestone cues
  */
 export class AudioEngine {
   private ctx: AudioContext | null = null;
@@ -37,6 +42,9 @@ export class AudioEngine {
   private delayNode: DelayNode | null = null;
   private delayFeedback: GainNode | null = null;
   private delayFilter: BiquadFilterNode | null = null;
+  private reverbNode: ConvolverNode | null = null;
+  private reverbGain: GainNode | null = null;
+  private noiseBuffer: AudioBuffer | null = null;
   private muted = false;
   private key: MusicalKey = 'D';
   private mode: MusicalMode = 'Major';
@@ -45,13 +53,27 @@ export class AudioEngine {
 
   public unlock(): void {
     if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
+
+      // Shared white-noise buffer (0.2s) reused for hi-hats & pick transients
+      const noiseLen = Math.floor(this.ctx.sampleRate * 0.2);
+      this.noiseBuffer = this.ctx.createBuffer(1, noiseLen, this.ctx.sampleRate);
+      const nd = this.noiseBuffer.getChannelData(0);
+      for (let i = 0; i < noiseLen; i++) {
+        nd[i] = Math.random() * 2 - 1;
+      }
 
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = this.muted ? 0 : 0.72;
 
-      // Soft master limiter/compressor for clean, punchy mix
+      // Gentle 32Hz high-pass to keep sub rumble clean on phones & monitors
+      const subHP = this.ctx.createBiquadFilter();
+      subHP.type = 'highpass';
+      subHP.frequency.value = 32;
+
       const comp = this.ctx.createDynamicsCompressor();
       comp.threshold.value = -14;
       comp.knee.value = 18;
@@ -59,7 +81,7 @@ export class AudioEngine {
       comp.attack.value = 0.004;
       comp.release.value = 0.14;
 
-      // Ambient dotted-eighth delay bus for worship/indie guitar shimmer
+      // Ambient dotted-eighth delay bus
       this.delayNode = this.ctx.createDelay(1.0);
       this.delayNode.delayTime.value = this.getDottedEighth();
 
@@ -75,11 +97,42 @@ export class AudioEngine {
       this.delayFeedback.connect(this.delayNode);
       this.delayFilter.connect(this.masterGain);
 
-      this.masterGain.connect(comp);
+      // Procedural 1.6s stereo impulse-response reverb bus
+      const irLen = Math.floor(this.ctx.sampleRate * 1.6);
+      const irBuf = this.ctx.createBuffer(2, irLen, this.ctx.sampleRate);
+      for (let ch = 0; ch < 2; ch++) {
+        const d = irBuf.getChannelData(ch);
+        for (let i = 0; i < irLen; i++) {
+          const t = i / irLen;
+          const decay = Math.pow(1 - t, 2.75);
+          d[i] = (Math.random() * 2 - 1) * decay;
+        }
+      }
+      this.reverbNode = this.ctx.createConvolver();
+      this.reverbNode.buffer = irBuf;
+      this.reverbGain = this.ctx.createGain();
+      this.reverbGain.gain.value = 0.2;
+      this.reverbNode.connect(this.reverbGain);
+      this.reverbGain.connect(this.masterGain);
+
+      this.masterGain.connect(subHP);
+      subHP.connect(comp);
       comp.connect(this.ctx.destination);
     }
 
     if (this.ctx.state === 'suspended') {
+      void this.ctx.resume();
+    }
+  }
+
+  public suspend(): void {
+    if (this.ctx && this.ctx.state === 'running') {
+      void this.ctx.suspend();
+    }
+  }
+
+  public resume(): void {
+    if (this.ctx && this.ctx.state === 'suspended' && !this.muted) {
       void this.ctx.resume();
     }
   }
@@ -126,29 +179,37 @@ export class AudioEngine {
     return prog[this.chordIndex % prog.length];
   }
 
-  /**
-   * Called on each musical beat from the game clock.
-   * Plays kick, ambient off-beat hi-hat, warm bass pulse, and pad swell on bar downbeats.
-   */
-  public triggerBeat(beatIndex: number, overdrive: boolean): void {
+  private makePan(lane: number): StereoPannerNode | null {
+    if (!this.ctx || typeof this.ctx.createStereoPanner !== 'function') return null;
+    const pan = this.ctx.createStereoPanner();
+    pan.pan.value = -0.6 + (Math.max(0, Math.min(5, lane)) / 5) * 1.2;
+    return pan;
+  }
+
+  public triggerBeat(beatIndex: number, overdrive: boolean, section: SongSection = 'VERSE'): void {
     if (!this.ctx || !this.masterGain || this.muted) return;
     const now = this.ctx.currentTime;
     const beatInBar = beatIndex % 4;
+    const isBig = section === 'CHORUS' || section === 'FINALE' || overdrive;
 
     if (beatInBar === 0) {
       this.chordIndex = Math.floor(beatIndex / 4);
-      this.playPadChord(now, overdrive);
-      this.playBassNote(now, this.getCurrentChordRootDegree(), 1.35);
-    } else if (beatInBar === 2) {
-      this.playBassNote(now, this.getCurrentChordRootDegree(), 0.9);
+      this.playPadChord(now, overdrive, section);
+      this.playBassNote(now, this.getCurrentChordRootDegree(), section === 'BRIDGE' ? 1.55 : 1.35, isBig);
+    } else if (beatInBar === 2 && section !== 'INTRO') {
+      this.playBassNote(now, this.getCurrentChordRootDegree(), 0.9, isBig);
     }
 
-    // Tight punchy kick on every beat (classic driving pulse)
-    this.playKick(now, beatInBar === 0 ? 0.56 : 0.40);
+    const kickAmp =
+      section === 'INTRO' ? (beatInBar === 0 ? 0.34 : 0.22)
+      : section === 'BRIDGE' ? (beatInBar === 0 ? 0.42 : 0.28)
+      : isBig ? (beatInBar === 0 ? 0.62 : 0.46)
+      : (beatInBar === 0 ? 0.54 : 0.38);
+    this.playKick(now, kickAmp);
 
-    // Soft rhythmic pulse hat on off-beats
     const eighthOffset = (60 / this.bpm) * 0.5;
-    this.playSoftHat(now + eighthOffset, overdrive ? 0.085 : 0.055);
+    const hatAmp = section === 'INTRO' ? 0.035 : isBig ? 0.09 : 0.055;
+    this.playSoftHat(now + eighthOffset, hatAmp);
   }
 
   private playKick(time: number, amp: number): void {
@@ -156,7 +217,7 @@ export class AudioEngine {
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
     osc.type = 'sine';
-    const jitter = 0.92 + Math.random() * 0.16; // +/-8% natural pitch variation
+    const jitter = 0.92 + Math.random() * 0.16;
     osc.frequency.setValueAtTime(128 * jitter, time);
     osc.frequency.exponentialRampToValueAtTime(42 * jitter, time + 0.13);
 
@@ -170,16 +231,9 @@ export class AudioEngine {
   }
 
   private playSoftHat(time: number, amp: number): void {
-    if (!this.ctx || !this.masterGain) return;
-    const bufferSize = Math.floor(this.ctx.sampleRate * 0.05);
-    const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < bufferSize; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufferSize * 0.28));
-    }
-
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer) return;
     const src = this.ctx.createBufferSource();
-    src.buffer = buffer;
+    src.buffer = this.noiseBuffer;
 
     const hp = this.ctx.createBiquadFilter();
     hp.type = 'highpass';
@@ -192,10 +246,10 @@ export class AudioEngine {
     src.connect(hp);
     hp.connect(gain);
     gain.connect(this.masterGain);
-    src.start(time);
+    src.start(time, 0, 0.06);
   }
 
-  private playBassNote(time: number, rootDegree: number, dur: number): void {
+  private playBassNote(time: number, rootDegree: number, dur: number, bright: boolean): void {
     if (!this.ctx || !this.masterGain) return;
     const freq = midiToFreq(this.getScaleMidi(rootDegree, -1));
     const osc = this.ctx.createOscillator();
@@ -206,11 +260,11 @@ export class AudioEngine {
     osc.frequency.setValueAtTime(freq, time);
 
     filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(340, time);
-    filter.frequency.exponentialRampToValueAtTime(140, time + dur);
+    filter.frequency.setValueAtTime(bright ? 420 : 320, time);
+    filter.frequency.exponentialRampToValueAtTime(135, time + dur);
 
     gain.gain.setValueAtTime(0.001, time);
-    gain.gain.linearRampToValueAtTime(0.28, time + 0.02);
+    gain.gain.linearRampToValueAtTime(bright ? 0.30 : 0.25, time + 0.02);
     gain.gain.exponentialRampToValueAtTime(0.001, time + dur);
 
     osc.connect(filter);
@@ -220,29 +274,29 @@ export class AudioEngine {
     osc.stop(time + dur + 0.04);
   }
 
-  private playPadChord(time: number, overdrive: boolean): void {
+  private playPadChord(time: number, overdrive: boolean, section: SongSection): void {
     if (!this.ctx || !this.masterGain) return;
     const rootDeg = this.getCurrentChordRootDegree();
     const barDur = (60 / this.bpm) * 4;
-    const degrees = [rootDeg, rootDeg + 2, rootDeg + 4, rootDeg + 6]; // Warm 7th voicing
+    const degrees = [rootDeg, rootDeg + 2, rootDeg + 4, rootDeg + 6];
+    const open = overdrive || section === 'CHORUS' || section === 'FINALE';
 
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(overdrive ? 1250 : 720, time);
-    filter.frequency.linearRampToValueAtTime(overdrive ? 1850 : 1020, time + barDur * 0.45);
+    filter.frequency.setValueAtTime(open ? 1280 : 720, time);
+    filter.frequency.linearRampToValueAtTime(open ? 1900 : 1020, time + barDur * 0.45);
     filter.frequency.linearRampToValueAtTime(520, time + barDur);
 
     const padGain = this.ctx.createGain();
     padGain.gain.setValueAtTime(0.001, time);
-    padGain.gain.linearRampToValueAtTime(overdrive ? 0.14 : 0.10, time + 0.35);
-    padGain.gain.setValueAtTime(overdrive ? 0.12 : 0.085, time + barDur * 0.72);
+    padGain.gain.linearRampToValueAtTime(open ? 0.13 : 0.095, time + 0.35);
+    padGain.gain.setValueAtTime(open ? 0.11 : 0.08, time + barDur * 0.72);
     padGain.gain.exponentialRampToValueAtTime(0.001, time + barDur + 0.25);
 
     filter.connect(padGain);
     padGain.connect(this.masterGain);
-    if (this.delayNode) {
-      padGain.connect(this.delayNode);
-    }
+    if (this.delayNode) padGain.connect(this.delayNode);
+    if (this.reverbNode) padGain.connect(this.reverbNode);
 
     degrees.forEach((deg, idx) => {
       if (!this.ctx) return;
@@ -257,13 +311,13 @@ export class AudioEngine {
   }
 
   /**
-   * Warm plucked guitar-like harmonic note when catching a gem on string lane 0..5.
+   * Stereo-panned plucked guitar note with 12ms pick transient,
+   * dual body resonance peaks (110Hz/240Hz), and 2nd-harmonic shimmer at combo >= 12 / OD.
    */
   public playGuitarPluck(lane: number, combo: number, overdrive: boolean): void {
     if (!this.ctx || !this.masterGain || this.muted) return;
     const now = this.ctx.currentTime;
     const rootDeg = this.getCurrentChordRootDegree();
-    // Map 6 strings across chord tones & upper extensions for pleasing melodies
     const laneIntervals = [0, 2, 4, 6, 7, 9];
     const deg = rootDeg + laneIntervals[Math.max(0, Math.min(5, lane))];
     const freq = midiToFreq(this.getScaleMidi(deg, lane >= 4 ? 1 : 0));
@@ -273,44 +327,85 @@ export class AudioEngine {
     osc1.type = 'triangle';
     osc2.type = 'sawtooth';
     osc1.frequency.setValueAtTime(freq, now);
-    osc2.frequency.setValueAtTime(freq * (overdrive ? 2 : 1), now);
+    const shimmer = overdrive || combo >= 12;
+    osc2.frequency.setValueAtTime(freq * (shimmer ? 2 : 1), now);
     osc2.detune.setValueAtTime(4.5, now);
+
+    // Gentle acoustic guitar body resonance
+    const body1 = this.ctx.createBiquadFilter();
+    body1.type = 'peaking';
+    body1.frequency.value = 110;
+    body1.Q.value = 1.4;
+    body1.gain.value = 3.2;
+
+    const body2 = this.ctx.createBiquadFilter();
+    body2.type = 'peaking';
+    body2.frequency.value = 240;
+    body2.Q.value = 1.8;
+    body2.gain.value = 2.6;
 
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    const brightness = Math.min(4800, 1900 + combo * 45 + (overdrive ? 900 : 0));
+    const brightness = Math.min(4900, 1950 + combo * 45 + (overdrive ? 900 : 0));
     filter.frequency.setValueAtTime(brightness, now);
-    filter.frequency.exponentialRampToValueAtTime(480, now + 0.55);
+    filter.frequency.exponentialRampToValueAtTime(480, now + 0.56);
 
     const gain = this.ctx.createGain();
     gain.gain.setValueAtTime(0.001, now);
     gain.gain.linearRampToValueAtTime(0.24, now + 0.006);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.62);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.64);
 
     const subGain = this.ctx.createGain();
-    subGain.gain.value = 0.25;
+    subGain.gain.value = shimmer ? 0.3 : 0.24;
 
-    osc1.connect(filter);
+    // 12ms filtered pick transient attack
+    if (this.noiseBuffer) {
+      const pick = this.ctx.createBufferSource();
+      pick.buffer = this.noiseBuffer;
+      const pickBp = this.ctx.createBiquadFilter();
+      pickBp.type = 'bandpass';
+      pickBp.frequency.value = 2400 + lane * 380;
+      pickBp.Q.value = 1.8;
+      const pickG = this.ctx.createGain();
+      pickG.gain.setValueAtTime(0.11, now);
+      pickG.gain.exponentialRampToValueAtTime(0.001, now + 0.012);
+      pick.connect(pickBp);
+      pickBp.connect(pickG);
+      pickG.connect(filter);
+      pick.start(now, 0, 0.014);
+    }
+
+    osc1.connect(body1);
     osc2.connect(subGain);
-    subGain.connect(filter);
+    subGain.connect(body1);
+    body1.connect(body2);
+    body2.connect(filter);
     filter.connect(gain);
-    gain.connect(this.masterGain);
+
+    const pan = this.makePan(lane);
+    if (pan) {
+      gain.connect(pan);
+      pan.connect(this.masterGain);
+    } else {
+      gain.connect(this.masterGain);
+    }
+
     if (this.delayNode) {
       const send = this.ctx.createGain();
       send.gain.value = 0.42;
       gain.connect(send);
       send.connect(this.delayNode);
     }
+    if (this.reverbNode) {
+      gain.connect(this.reverbNode);
+    }
 
     osc1.start(now);
     osc2.start(now);
-    osc1.stop(now + 0.66);
-    osc2.stop(now + 0.66);
+    osc1.stop(now + 0.68);
+    osc2.stop(now + 0.68);
   }
 
-  /**
-   * Lush strummed guitar chord swell for Chord Gates or Spacebar Overdrive Pulse.
-   */
   public playChordStrum(overdrive: boolean): void {
     if (!this.ctx || !this.masterGain || this.muted) return;
     const now = this.ctx.currentTime;
@@ -339,22 +434,89 @@ export class AudioEngine {
 
       osc.connect(filter);
       filter.connect(gain);
-      gain.connect(this.masterGain);
+
+      const pan = this.makePan(i);
+      if (pan) {
+        gain.connect(pan);
+        pan.connect(this.masterGain);
+      } else {
+        gain.connect(this.masterGain);
+      }
       if (this.delayNode) {
         const send = this.ctx.createGain();
-        send.gain.value = 0.5;
+        send.gain.value = 0.48;
         gain.connect(send);
         send.connect(this.delayNode);
       }
+      if (this.reverbNode) gain.connect(this.reverbNode);
 
       osc.start(t);
       osc.stop(t + 1.2);
     });
   }
 
-  /**
-   * Short muted percussive thud for misses or obstacle hits.
-   */
+  public playSectionRiser(): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const rootDeg = this.getCurrentChordRootDegree();
+    [0, 4, 7].forEach((offset, i) => {
+      if (!this.ctx || !this.masterGain) return;
+      const t = now + i * 0.065;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(midiToFreq(this.getScaleMidi(rootDeg + offset, 1)), t);
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(0.085, t + 0.04);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      if (this.reverbNode) gain.connect(this.reverbNode);
+      osc.start(t);
+      osc.stop(t + 0.48);
+    });
+  }
+
+  public playCloseDodgeZing(): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(880, now);
+    osc.frequency.exponentialRampToValueAtTime(1760, now + 0.14);
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.11, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.2);
+  }
+
+  public playMilestoneChime(tier: 1 | 2): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const rootDeg = this.getCurrentChordRootDegree();
+    const intervals = tier === 1 ? [0, 4] : [0, 4, 7, 11];
+    intervals.forEach((off, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const t = now + idx * 0.055;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(midiToFreq(this.getScaleMidi(rootDeg + off, 1)), t);
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(0.12, t + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.55);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      if (this.reverbNode) gain.connect(this.reverbNode);
+      osc.start(t);
+      osc.stop(t + 0.58);
+    });
+  }
+
   public playMissThud(): void {
     if (!this.ctx || !this.masterGain || this.muted) return;
     const now = this.ctx.currentTime;
@@ -377,5 +539,55 @@ export class AudioEngine {
     gain.connect(this.masterGain);
     osc.start(now);
     osc.stop(now + 0.2);
+  }
+
+  public playFretBuzz(): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const jitter = 0.92 + Math.random() * 0.16;
+    const osc = this.ctx.createOscillator();
+    const osc2 = this.ctx.createOscillator();
+    osc.type = 'sawtooth';
+    osc2.type = 'square';
+    osc.frequency.setValueAtTime(92 * jitter, now);
+    osc2.frequency.setValueAtTime(97 * jitter, now);
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = 620;
+    bp.Q.value = 3.2;
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.22, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    osc.connect(bp);
+    osc2.connect(bp);
+    bp.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc2.start(now);
+    osc.stop(now + 0.17);
+    osc2.stop(now + 0.17);
+  }
+
+  public playSustainShimmer(lane: number): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const rootDeg = this.getCurrentChordRootDegree();
+    const laneIntervals = [0, 2, 4, 6, 7, 9];
+    const freq = midiToFreq(
+      this.getScaleMidi(rootDeg + laneIntervals[Math.max(0, Math.min(5, lane))], 1)
+    );
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, now);
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.08, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    if (this.delayNode) gain.connect(this.delayNode);
+    if (this.reverbNode) gain.connect(this.reverbNode);
+    osc.start(now);
+    osc.stop(now + 0.23);
   }
 }
