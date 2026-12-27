@@ -63,6 +63,23 @@ jobs:
           chmod 700 ~/.ssh
           ssh-keyscan -p 2222 -H "${host}" >> ~/.ssh/known_hosts
 
+          python3 - << 'PY'
+          import os
+          user = os.environ.get("WPX_FTP_USERNAME", "")
+          pw = os.environ.get("LFTP_PASSWORD", "")
+          host = os.environ.get("WPX_FTP_SERVER", "")
+          remote = os.environ.get("WPX_FTP_REMOTE_DIR", "")
+          print("username_len", len(user))
+          print("username_matches_expected", user == "fretline_drift.ftp@sandymusiclab")
+          print("username_has_space_or_newline", any(c.isspace() for c in user))
+          print("password_len", len(pw))
+          print("password_has_edge_whitespace", pw != pw.strip())
+          print("server_is_s18", host.strip() in ("s18.wpxhosting.com", "sftp://s18.wpxhosting.com", "sftp://s18.wpxhosting.com:2222"))
+          print("server_len", len(host))
+          print("remote_dir_len", len(remote))
+          print("remote_dir_matches_requested", remote == "sandymusiclab.com/public_html/fretline-drift/")
+          PY
+
           lftp_run() {
             lftp --env-password -u "${WPX_FTP_USERNAME}" -p 2222 "sftp://${host}"
           }
