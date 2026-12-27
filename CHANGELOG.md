@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- GitHub Actions workflow to build and deploy `dist/` to WPX (`public_html/fretline-drift/`) on pushes to `main`. Prepared locally; not live until the WPX FTP secrets are configured and the workflow is pushed.
+- GitHub Actions workflow to build and deploy `dist/` to WPX (`public_html/fretline-drift/`) over SFTP on pushes to `main`, after a read-only check that the remote folder is the game directory.
 
 ## [1.0.0] - 2026-12-27
 
