@@ -122,6 +122,32 @@ jobs:
             set -e
             rm -f /tmp/wpx.netrc
             echo "FTPS port 21 curl exit ${ftps_rc}."
+            python3 - << 'PY'
+          import os
+          from pathlib import Path
+          user = os.environ["WPX_FTP_USERNAME"].replace("\\", "\\\\").replace('"', '\\"')
+          pw = os.environ["SSHPASS"].replace("\\", "\\\\").replace('"', '\\"')
+          Path("/tmp/wpx-ftps.lftp").write_text(
+              "set cmd:fail-exit yes\n"
+              "set ftp:ssl-allow true\n"
+              "set ftp:ssl-force false\n"
+              "set ssl:verify-certificate no\n"
+              "set net:max-retries 1\n"
+              f'open -u "{user}","{pw}" ftp://{os.environ["WPX_FTP_SERVER"].split("://")[-1].split("/")[0].split(":")[0]}:21\n'
+              "ls\n"
+              "bye\n",
+              encoding="utf-8",
+          )
+          os.chmod("/tmp/wpx-ftps.lftp", 0o600)
+          PY
+            set +e
+            lftp -f /tmp/wpx-ftps.lftp > /tmp/lftp-ftps.out 2> /tmp/lftp-ftps.err
+            lftp_ftps_rc=$?
+            set -e
+            rm -f /tmp/wpx-ftps.lftp
+            echo "lftp FTPS port 21 exit ${lftp_ftps_rc}."
+            redact < /tmp/lftp-ftps.err || true
+            echo
             redact < /tmp/ftps-list.err || true
             echo
             if [ "${ftps_rc}" -eq 0 ]; then
