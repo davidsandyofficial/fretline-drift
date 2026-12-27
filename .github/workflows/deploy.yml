@@ -39,69 +39,113 @@ jobs:
           test -f dist/sw.js
           test -f dist/index.html
 
-      - name: Install lftp
-        run: sudo apt-get update && sudo apt-get install -y lftp
+      - name: Install deploy tools
+        run: sudo apt-get update && sudo apt-get install -y sshpass lftp rsync openssh-client
 
       - name: Deploy dist to WPX over SFTP (port 2222)
         env:
           WPX_FTP_SERVER: ${{ secrets.WPX_FTP_SERVER }}
           WPX_FTP_USERNAME: ${{ secrets.WPX_FTP_USERNAME }}
-          LFTP_PASSWORD: ${{ secrets.WPX_FTP_PASSWORD }}
+          SSHPASS: ${{ secrets.WPX_FTP_PASSWORD }}
           WPX_FTP_REMOTE_DIR: ${{ secrets.WPX_FTP_REMOTE_DIR }}
         run: |
           set -euo pipefail
-          if [ -z "${WPX_FTP_SERVER}" ] || [ -z "${WPX_FTP_USERNAME}" ] || [ -z "${LFTP_PASSWORD}" ]; then
+          if [ -z "${WPX_FTP_SERVER}" ] || [ -z "${WPX_FTP_USERNAME}" ] || [ -z "${SSHPASS}" ]; then
             echo "Missing WPX_FTP_SERVER, WPX_FTP_USERNAME, or WPX_FTP_PASSWORD."
             exit 1
           fi
 
           host="${WPX_FTP_SERVER#sftp://}"
           host="${host#ssh://}"
+          host="${host#ftps://}"
+          host="${host#ftp://}"
           host="${host%%/*}"
           host="${host%%:*}"
+
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
-          ssh-keyscan -p 2222 -H "${host}" >> ~/.ssh/known_hosts
+          ssh-keyscan -p 2222 -H "${host}" >> ~/.ssh/known_hosts 2>/dev/null || true
 
-          python3 - << 'PY'
-          import os
-          user = os.environ.get("WPX_FTP_USERNAME", "")
-          pw = os.environ.get("LFTP_PASSWORD", "")
-          host = os.environ.get("WPX_FTP_SERVER", "")
-          remote = os.environ.get("WPX_FTP_REMOTE_DIR", "")
-          print("username_len", len(user))
-          print("username_matches_expected", user == "fretline_drift.ftp@sandymusiclab")
-          print("username_has_space_or_newline", any(c.isspace() for c in user))
-          print("password_len", len(pw))
-          print("password_has_edge_whitespace", pw != pw.strip())
-          print("server_is_s18", host.strip() in ("s18.wpxhosting.com", "sftp://s18.wpxhosting.com", "sftp://s18.wpxhosting.com:2222"))
-          print("server_len", len(host))
-          print("remote_dir_len", len(remote))
-          print("remote_dir_matches_requested", remote == "sandymusiclab.com/public_html/fretline-drift/")
-          PY
-
-          lftp_run() {
-            lftp --env-password -u "${WPX_FTP_USERNAME}" -p 2222 "sftp://${host}"
+          redact() {
+            python3 -c '
+          import os, sys
+          text = sys.stdin.read()
+          secret = os.environ.get("SSHPASS", "")
+          if secret:
+              text = text.replace(secret, "[redacted]")
+          sys.stdout.write(text)
+          '
           }
 
-          # Read-only listing. Never prints credentials.
+          sftp_batch() {
+            sshpass -e sftp -P 2222 \
+              -o BatchMode=no \
+              -o PubkeyAuthentication=no \
+              -o PreferredAuthentications=password,keyboard-interactive \
+              -o StrictHostKeyChecking=yes \
+              -o "User=${WPX_FTP_USERNAME}" \
+              -b - "${host}"
+          }
+
+          echo "Testing SFTP login on port 2222 with sshpass."
+          set +e
+          printf 'ls -la\n' | sftp_batch > /tmp/sftp-login.out 2> /tmp/sftp-login.err
+          login_rc=$?
+          set -e
+
+          if [ "${login_rc}" -ne 0 ]; then
+            echo "SFTP port 2222 login failed (exit ${login_rc})."
+            redact < /tmp/sftp-login.err || true
+            echo
+            echo "Read-only FTPS check on port 21."
+            python3 - << 'PY'
+          import os
+          from pathlib import Path
+          host = os.environ["WPX_FTP_SERVER"]
+          for prefix in ("sftp://", "ssh://", "ftps://", "ftp://"):
+              if host.startswith(prefix):
+                  host = host[len(prefix):]
+          host = host.split("/")[0].split(":")[0]
+          user = os.environ["WPX_FTP_USERNAME"]
+          pw = os.environ["SSHPASS"]
+          def q(value):
+              return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+          Path("/tmp/wpx.netrc").write_text(
+              f"machine {host} login {q(user)} password {q(pw)}\n",
+              encoding="utf-8",
+          )
+          os.chmod("/tmp/wpx.netrc", 0o600)
+          PY
+            set +e
+            curl -sS --connect-timeout 20 --max-time 40 --ftp-pasv --ssl --netrc-file /tmp/wpx.netrc "ftp://${host}:21/" -o /tmp/ftps-list.out 2> /tmp/ftps-list.err
+            ftps_rc=$?
+            set -e
+            rm -f /tmp/wpx.netrc
+            echo "FTPS port 21 curl exit ${ftps_rc}."
+            redact < /tmp/ftps-list.err || true
+            echo
+            if [ "${ftps_rc}" -eq 0 ]; then
+              echo "FTPS port 21 login succeeded. Listing was read-only; no files were changed."
+            else
+              echo "FTPS port 21 login did not succeed. No files were changed."
+            fi
+            exit 1
+          fi
+
+          echo "SFTP port 2222 login succeeded."
+
           list_dir() {
             local dir="$1"
-            lftp_run <<EOF
-          set cmd:fail-exit yes
-          set sftp:auto-confirm no
-          cls -1 -- "${dir}"
-          bye
-          EOF
+            printf 'ls -la %s\n' "${dir}" | sftp_batch
           }
 
           has_name() {
             local listing="$1"
             local name="$2"
-            printf '%s\n' "${listing}" | sed 's#/$##; s#.*/##' | grep -Fxq -- "${name}"
+            printf '%s\n' "${listing}" | awk '{print $NF}' | sed 's#/$##' | grep -Fxq -- "${name}"
           }
 
-          candidates=("." )
+          candidates=(".")
           if [ -n "${WPX_FTP_REMOTE_DIR:-}" ]; then
             candidates+=("${WPX_FTP_REMOTE_DIR}")
           fi
@@ -113,17 +157,10 @@ jobs:
           for cand in "${candidates[@]}"; do
             i=$((i + 1))
             listing=""
-            if ! listing="$(list_dir "${cand}" 2>/tmp/lftp-list.err)"; then
-              echo "Candidate ${i} listing error:"
-              python3 - << 'PY'
-          import os
-          text = open("/tmp/lftp-list.err", encoding="utf-8", errors="replace").read()
-          secret = os.environ.get("LFTP_PASSWORD", "")
-          if secret:
-              text = text.replace(secret, "[redacted]")
-          print(text, end="")
-          PY
+            if ! listing="$(list_dir "${cand}" 2>/tmp/sftp-list.err)"; then
               echo "Candidate ${i} could not be listed."
+              redact < /tmp/sftp-list.err || true
+              echo
               continue
             fi
             if has_name "${listing}" "wp-config.php" || has_name "${listing}" "wp-content"; then
@@ -146,9 +183,14 @@ jobs:
 
           echo "Verified deploy target: ${matched_label} (${target})"
 
-          lftp_run <<EOF
-          set cmd:fail-exit yes
-          set sftp:auto-confirm no
-          mirror --reverse --delete --verbose ./dist/ "${target}"
-          bye
-          EOF
+          dest="${target}"
+          case "${dest}" in
+            */) ;;
+            *) dest="${dest}/" ;;
+          esac
+
+          rsync -av --delete \
+            -e "sshpass -e ssh -p 2222 -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive -o StrictHostKeyChecking=yes -o User=${WPX_FTP_USERNAME}" \
+            ./dist/ "${host}:${dest}"
+
+          echo "Deploy finished."
