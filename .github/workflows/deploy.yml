@@ -81,7 +81,7 @@ jobs:
           has_name() {
             local listing="$1"
             local name="$2"
-            printf '%s\n' "${listing}" | sed 's#/$##' | grep -Fxq -- "${name}"
+            printf '%s\n' "${listing}" | sed 's#/$##; s#.*/##' | grep -Fxq -- "${name}"
           }
 
           candidates=("." )
@@ -96,7 +96,16 @@ jobs:
           for cand in "${candidates[@]}"; do
             i=$((i + 1))
             listing=""
-            if ! listing="$(list_dir "${cand}" 2>/dev/null)"; then
+            if ! listing="$(list_dir "${cand}" 2>/tmp/lftp-list.err)"; then
+              echo "Candidate ${i} listing error:"
+              python3 - << 'PY'
+          import os
+          text = open("/tmp/lftp-list.err", encoding="utf-8", errors="replace").read()
+          secret = os.environ.get("LFTP_PASSWORD", "")
+          if secret:
+              text = text.replace(secret, "[redacted]")
+          print(text, end="")
+          PY
               echo "Candidate ${i} could not be listed."
               continue
             fi
