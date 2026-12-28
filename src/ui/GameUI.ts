@@ -1,12 +1,24 @@
-import { APP_CONFIG } from '../config';
+import { trackEvent } from '../analytics';
+import { APP_CONFIG, SONG_ORDER, SONG_TRACKS } from '../config';
 import { FretlineGame } from '../game/FretlineGame';
-import type { BpmTier, HudSnapshot, MusicalKey, MusicalMode, QualityTier, RunSummary } from '../types';
+import type {
+  BpmTier,
+  HudSnapshot,
+  MusicalKey,
+  MusicalMode,
+  QualityTier,
+  RunSummary,
+  SongId,
+} from '../types';
 
 export interface InitialChallengeParams {
+  song?: SongId;
   key?: MusicalKey;
   mode?: MusicalMode;
   bpm?: BpmTier;
   dailyChallenge?: boolean;
+  dailyDate?: string;
+  seed?: number;
   targetScore?: number;
 }
 
@@ -20,10 +32,22 @@ export class GameUI {
   private timingTimer = 0;
   private lastBannerSeq = -1;
   private bannerTimer = 0;
+  private lastPhase = 'menu';
+
+  // Tap-to-calibrate metronome state
+  private calActive = false;
+  private calInterval = 0;
+  private calClickTimes: number[] = [];
+  private calDeltasMs: number[] = [];
+  private calBtnRefs: HTMLButtonElement[] = [];
+
+  // Cached DOM refs
   private timingEl!: HTMLElement;
   private bannerEl!: HTMLElement;
   private sectionEl!: HTMLElement;
   private targetPillEl!: HTMLElement;
+  private hudSpotifyEl!: HTMLAnchorElement;
+  private scSpotifyEl!: HTMLAnchorElement;
   private scPerfEl!: HTMLElement;
   private scGreatEl!: HTMLElement;
   private scGoodEl!: HTMLElement;
@@ -31,10 +55,13 @@ export class GameUI {
   private scBestEl!: HTMLElement;
   private scNewBestEl!: HTMLElement;
   private contextLostEl!: HTMLElement;
+  private liveAnnouncerEl!: HTMLElement;
+  private startBtnEl!: HTMLButtonElement;
+  private synthConfigRow!: HTMLElement;
+  private songHintEl!: HTMLElement;
   private deferredPrompt: (Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> }) | null = null;
   private installBtn!: HTMLButtonElement;
 
-  // Cached DOM refs
   private scoreEl!: HTMLElement;
   private comboEl!: HTMLElement;
   private multEl!: HTMLElement;
@@ -81,20 +108,70 @@ export class GameUI {
     this.setupInstallPrompt();
   }
 
+  private buildCalibrationMarkup(idSuffix: string): string {
+    return `
+      <div class="sml-game-cal-box">
+        <div class="sml-game-cal-head">
+          <label class="sml-game-label" for="sml-cal-slider-${idSuffix}">Timing Calibration</label>
+          <span class="sml-game-cal-val" data-ref="cal-val">0 ms</span>
+        </div>
+        <div class="sml-game-cal-controls">
+          <input
+            id="sml-cal-slider-${idSuffix}"
+            type="range"
+            min="-150"
+            max="150"
+            step="5"
+            value="0"
+            class="sml-game-range"
+            data-ref="cal-slider"
+            aria-label="Audio timing calibration offset in milliseconds"
+          />
+          <button type="button" class="sml-game-mini-btn" data-action="tap-calibrate" data-ref="cal-tap-btn">
+            Tap to Calibrate
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
   private buildMarkup(): string {
     const lanePillsHtml = APP_CONFIG.laneLabels
       .map((lbl, idx) => `<span class="sml-game-lane-pill" data-lane="${idx}">${lbl}</span>`)
       .join('');
 
+    const songButtonsHtml = SONG_ORDER.map((id) => {
+      const t = SONG_TRACKS[id];
+      const sub = id === 'synth' ? 'Custom BPM' : `${t.bpm} BPM`;
+      return `
+        <button
+          type="button"
+          class="sml-game-song-pill"
+          data-action="pick-song"
+          data-song="${id}"
+          aria-pressed="${id === 'floor' ? 'true' : 'false'}"
+        >
+          <span class="sml-game-song-title">${t.title}</span>
+          <span class="sml-game-song-meta">${sub}</span>
+        </button>
+      `;
+    }).join('');
+
+    const songOptionsHtml = SONG_ORDER.map((id) => {
+      const t = SONG_TRACKS[id];
+      return `<option value="${id}"${id === 'floor' ? ' selected' : ''}>${t.title} (${id === 'synth' ? 'Procedural' : `${t.bpm} BPM`})</option>`;
+    }).join('');
+
     return `
       <div class="sml-game-stage"></div>
+      <div class="sr-only" aria-live="polite" aria-atomic="true" data-ref="live-announcer"></div>
       <div class="sml-game-progress-track">
         <div class="sml-game-progress-fill"></div>
       </div>
 
       <div class="sml-game-topbar">
         <div class="sml-game-brand-group sml-game-standalone-only">
-          <a class="sml-game-brand-mark" href="${APP_CONFIG.brandUrl}" target="_blank" rel="noopener noreferrer">
+          <a class="sml-game-brand-mark" href="${APP_CONFIG.brandUrl}" target="_blank" rel="noopener noreferrer" data-cta="brand-topbar">
             <span class="sml-game-dot"></span>
             <span>${APP_CONFIG.brandName}</span>
           </a>
@@ -106,7 +183,7 @@ export class GameUI {
           <button type="button" class="sml-game-icon-btn sml-game-standalone-only sml-game-topbar-extra" data-action="embed" title="Copy WordPress embed iframe">
             Embed
           </button>
-          <a class="sml-game-icon-btn sml-game-standalone-only sml-game-topbar-extra" href="${APP_CONFIG.githubUrl}" target="_blank" rel="noopener noreferrer">
+          <a class="sml-game-icon-btn sml-game-standalone-only sml-game-topbar-extra" href="${APP_CONFIG.githubUrl}" target="_blank" rel="noopener noreferrer" data-cta="github-topbar">
             ${APP_CONFIG.githubLabel}
           </a>
           <button type="button" class="sml-game-icon-btn" data-action="mute" aria-label="Toggle audio">
@@ -130,8 +207,18 @@ export class GameUI {
 
         <div class="sml-game-timer-panel">
           <div class="sml-game-timer-val" data-ref="timer">60.0</div>
-          <div class="sml-game-key-label" data-ref="keylabel">D Major · 118 BPM</div>
+          <div class="sml-game-key-label" data-ref="keylabel">Floor · 126 BPM</div>
           <div class="sml-game-section-pill" data-ref="section">INTRO</div>
+          <a
+            class="sml-game-spotify-pill"
+            data-ref="hud-spotify"
+            data-show="false"
+            href="https://open.spotify.com/track/75ThIEuNKcLA3TF0YJ8Bz9"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Now Playing — Listen on Spotify ↗
+          </a>
         </div>
 
         <div class="sml-game-banner" data-ref="banner" data-show="false"></div>
@@ -154,15 +241,28 @@ export class GameUI {
             <p class="sml-game-kicker">6-String Harmonic Runner</p>
             <h2 class="sml-game-title">${APP_CONFIG.title}</h2>
             <p class="sml-game-subtitle">
-              Glide across six live-synthesized strings. Catch harmonic gems, strum chord gates, and unleash Overdrive.
+              Play along to original guitar tracks by David Sandy or live Web Audio synthesis.
             </p>
           </div>
 
-          <button type="button" class="sml-game-primary-btn" data-action="start">
+          <div class="sml-game-song-section">
+            <div class="sml-game-song-header">
+              <label class="sml-game-label" for="sml-song-select">Song</label>
+              <span class="sml-game-song-hint" data-ref="song-hint">David Sandy · 126 BPM</span>
+            </div>
+            <div class="sml-game-song-grid" role="group" aria-label="Choose song">
+              ${songButtonsHtml}
+            </div>
+            <select id="sml-song-select" class="sr-only" data-ref="select-song" aria-label="Select song track">
+              ${songOptionsHtml}
+            </select>
+          </div>
+
+          <button type="button" class="sml-game-primary-btn" data-action="start" data-ref="start-btn">
             Play
           </button>
 
-          <div class="sml-game-config-grid">
+          <div class="sml-game-config-grid" data-ref="synth-config">
             <div class="sml-game-field">
               <label class="sml-game-label" for="sml-key-select">Key</label>
               <select id="sml-key-select" class="sml-game-select" data-ref="select-key">
@@ -175,7 +275,7 @@ export class GameUI {
               </select>
             </div>
             <div class="sml-game-field">
-              <label class="sml-game-label" for="sml-mode-select">Mode</label>
+              <label class="sml-game-label" for="sml-mode-select">Biome</label>
               <select id="sml-mode-select" class="sml-game-select" data-ref="select-mode">
                 <option value="Major" selected>Major</option>
                 <option value="Minor">Minor</option>
@@ -193,7 +293,7 @@ export class GameUI {
           </div>
 
           <details class="sml-game-options">
-            <summary class="sml-game-options-summary">Options</summary>
+            <summary class="sml-game-options-summary">Options &amp; Calibration</summary>
             <div class="sml-game-options-body">
               <div class="sml-game-field">
                 <label class="sml-game-label" for="sml-quality-menu">Visual Quality</label>
@@ -203,9 +303,14 @@ export class GameUI {
                   <option value="ultra">Ultra — Full Cinematic</option>
                 </select>
               </div>
+              ${this.buildCalibrationMarkup('menu')}
               <label class="sml-game-toggle-row">
                 <input type="checkbox" data-ref="daily-challenge" />
                 <span>Daily Challenge (same chart for everyone today)</span>
+              </label>
+              <label class="sml-game-toggle-row">
+                <input type="checkbox" data-ref="colorblind-mode" />
+                <span>Colorblind-safe palette &amp; distinct shapes</span>
               </label>
               <label class="sml-game-toggle-row">
                 <input type="checkbox" data-ref="reduced-motion" />
@@ -215,7 +320,7 @@ export class GameUI {
           </details>
 
           <div class="sml-game-controls-hint">
-            <span><span class="sml-game-kbd">A/D</span> or <span class="sml-game-kbd">←/→</span> Strings</span>
+            <span><span class="sml-game-kbd">←</span><span class="sml-game-kbd">→</span> or <span class="sml-game-kbd">1-6</span> Strings</span>
             <span><span class="sml-game-kbd">Space</span> Strum / OD</span>
             <span>Touch drag on mobile</span>
           </div>
@@ -228,6 +333,11 @@ export class GameUI {
             <p class="sml-game-kicker">Session Paused</p>
             <h2 class="sml-game-title">Hold the Fret</h2>
           </div>
+          ${this.buildCalibrationMarkup('pause')}
+          <label class="sml-game-toggle-row">
+            <input type="checkbox" data-ref="colorblind-mode" />
+            <span>Colorblind-safe palette &amp; distinct shapes</span>
+          </label>
           <button type="button" class="sml-game-primary-btn" data-action="resume">
             Resume Run
           </button>
@@ -244,10 +354,21 @@ export class GameUI {
             <div>
               <p class="sml-game-kicker">Run Complete <span class="sml-game-best-badge" data-ref="sc-new-best" data-show="false">NEW BEST</span></p>
               <h2 class="sml-game-title" style="margin-bottom:2px;">Scorecard</h2>
-              <p class="sml-game-subtitle" data-ref="sc-meta">D Major · 118 BPM</p>
+              <p class="sml-game-subtitle" data-ref="sc-meta">Floor · 126 BPM</p>
             </div>
             <div class="sml-game-grade-badge" data-ref="sc-grade">S</div>
           </div>
+
+          <a
+            class="sml-game-spotify-card"
+            data-ref="sc-spotify"
+            data-show="false"
+            href="https://open.spotify.com/track/75ThIEuNKcLA3TF0YJ8Bz9"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Now Playing — Listen on Spotify ↗
+          </a>
 
           <div class="sml-game-stats-grid">
             <div class="sml-game-stat-box">
@@ -297,13 +418,17 @@ export class GameUI {
                 <span>Daily Challenge (same chart for everyone today)</span>
               </label>
               <label class="sml-game-toggle-row">
+                <input type="checkbox" data-ref="colorblind-mode" />
+                <span>Colorblind-safe palette &amp; distinct shapes</span>
+              </label>
+              <label class="sml-game-toggle-row">
                 <input type="checkbox" data-ref="reduced-motion" />
                 <span>Reduced motion &amp; screen shake</span>
               </label>
             </div>
           </details>
 
-          <button type="button" class="sml-game-primary-btn" data-action="start">
+          <button type="button" class="sml-game-primary-btn" data-action="replay">
             Play Again
           </button>
         </div>
@@ -317,11 +442,11 @@ export class GameUI {
       </div>
 
       <div class="sml-game-footer">
-        <a class="sml-game-footer-link" href="${APP_CONFIG.brandUrl}" target="_blank" rel="noopener noreferrer">
+        <a class="sml-game-footer-link" href="${APP_CONFIG.brandUrl}" target="_blank" rel="noopener noreferrer" data-cta="brand-footer">
           ${this.isEmbed ? `Powered by ${APP_CONFIG.brandName}` : APP_CONFIG.brandName}
         </a>
         <span class="sml-game-footer-sep">·</span>
-        <a class="sml-game-footer-link" href="${APP_CONFIG.githubUrl}" target="_blank" rel="noopener noreferrer">
+        <a class="sml-game-footer-link" href="${APP_CONFIG.githubUrl}" target="_blank" rel="noopener noreferrer" data-cta="github-footer">
           ${APP_CONFIG.githubLabel}
         </a>
       </div>
@@ -338,6 +463,8 @@ export class GameUI {
     this.keyLabelEl = this.root.querySelector('[data-ref="keylabel"]')!;
     this.sectionEl = this.root.querySelector('[data-ref="section"]')!;
     this.targetPillEl = this.root.querySelector('[data-ref="target-pill"]')!;
+    this.hudSpotifyEl = this.root.querySelector('[data-ref="hud-spotify"]')!;
+    this.scSpotifyEl = this.root.querySelector('[data-ref="sc-spotify"]')!;
     this.bannerEl = this.root.querySelector('[data-ref="banner"]')!;
     this.timingEl = this.root.querySelector('[data-ref="timing"]')!;
     this.progressFillEl = this.root.querySelector('.sml-game-progress-fill')!;
@@ -348,6 +475,11 @@ export class GameUI {
     this.installBtn = this.root.querySelector('[data-action="install"]')!;
     this.toastEl = this.root.querySelector('.sml-game-toast')!;
     this.contextLostEl = this.root.querySelector('[data-ref="context-lost"]')!;
+    this.liveAnnouncerEl = this.root.querySelector('[data-ref="live-announcer"]')!;
+    this.startBtnEl = this.root.querySelector('[data-ref="start-btn"]')!;
+    this.synthConfigRow = this.root.querySelector('[data-ref="synth-config"]')!;
+    this.songHintEl = this.root.querySelector('[data-ref="song-hint"]')!;
+    this.calBtnRefs = Array.from(this.root.querySelectorAll<HTMLButtonElement>('[data-ref="cal-tap-btn"]'));
 
     this.menuOverlay = this.root.querySelector('[data-overlay="menu"]')!;
     this.pauseOverlay = this.root.querySelector('[data-overlay="pause"]')!;
@@ -368,19 +500,32 @@ export class GameUI {
     this.scXLink = this.root.querySelector('[data-ref="sc-x"]')!;
   }
 
+  private announce(message: string): void {
+    this.liveAnnouncerEl.textContent = '';
+    window.setTimeout(() => {
+      this.liveAnnouncerEl.textContent = message;
+    }, 20);
+  }
+
   private bindEvents(initial?: InitialChallengeParams): void {
+    const songSel = this.root.querySelector<HTMLSelectElement>('[data-ref="select-song"]')!;
+    const songBtns = Array.from(this.root.querySelectorAll<HTMLButtonElement>('[data-action="pick-song"]'));
     const keySel = this.root.querySelector<HTMLSelectElement>('[data-ref="select-key"]')!;
     const modeSel = this.root.querySelector<HTMLSelectElement>('[data-ref="select-mode"]')!;
     const bpmSel = this.root.querySelector<HTMLSelectElement>('[data-ref="select-bpm"]')!;
     const qualSels = Array.from(this.root.querySelectorAll<HTMLSelectElement>('[data-ref="select-quality"]'));
     const dailyToggles = Array.from(this.root.querySelectorAll<HTMLInputElement>('[data-ref="daily-challenge"]'));
+    const cbToggles = Array.from(this.root.querySelectorAll<HTMLInputElement>('[data-ref="colorblind-mode"]'));
     const rmToggles = Array.from(this.root.querySelectorAll<HTMLInputElement>('[data-ref="reduced-motion"]'));
+    const calSliders = Array.from(this.root.querySelectorAll<HTMLInputElement>('[data-ref="cal-slider"]'));
+    const calVals = Array.from(this.root.querySelectorAll<HTMLElement>('[data-ref="cal-val"]'));
 
     const defaultQuality: QualityTier = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent)
       ? 'balanced'
       : 'ultra';
     qualSels.forEach((s) => (s.value = defaultQuality));
 
+    if (initial?.song) songSel.value = initial.song;
     if (initial?.key) keySel.value = initial.key;
     if (initial?.mode) modeSel.value = initial.mode;
     if (initial?.bpm) bpmSel.value = String(initial.bpm);
@@ -390,6 +535,35 @@ export class GameUI {
     if (initial?.targetScore) {
       this.game.setTargetScore(initial.targetScore);
     }
+    if (initial?.seed || initial?.dailyDate) {
+      this.game.setChallengeSeed(initial.seed ?? null, initial.dailyDate);
+    }
+
+    const syncSongVisuals = (songId: SongId) => {
+      const track = SONG_TRACKS[songId];
+      songSel.value = songId;
+      songBtns.forEach((btn) => {
+        const active = btn.dataset.song === songId;
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        btn.dataset.active = active ? 'true' : 'false';
+      });
+      this.songHintEl.textContent =
+        songId === 'synth'
+          ? 'Procedural Web Audio · Custom Key & BPM'
+          : `${track.artist} · ${track.bpm} BPM`;
+      this.synthConfigRow.dataset.synthOnly = songId === 'synth' ? 'true' : 'false';
+      keySel.disabled = songId !== 'synth';
+      bpmSel.disabled = songId !== 'synth';
+    };
+
+    const syncCalibrationUI = (ms: number) => {
+      calSliders.forEach((sl) => (sl.value = String(ms)));
+      calVals.forEach((v) => (v.textContent = `${ms > 0 ? '+' : ''}${ms} ms`));
+    };
+
+    syncCalibrationUI(this.game.getCalibrationMs());
+    const initCb = this.game.getColorblindMode();
+    cbToggles.forEach((t) => (t.checked = initCb));
 
     const syncSettings = (source?: HTMLElement) => {
       const qual =
@@ -400,24 +574,61 @@ export class GameUI {
         source instanceof HTMLInputElement && source.dataset.ref === 'daily-challenge'
           ? source.checked
           : dailyToggles[0].checked;
+      const songId = songSel.value as SongId;
 
       qualSels.forEach((s) => (s.value = qual));
       dailyToggles.forEach((t) => (t.checked = daily));
+      syncSongVisuals(songId);
 
       this.game.setSettings(
         keySel.value as MusicalKey,
         modeSel.value as MusicalMode,
         Number(bpmSel.value) as BpmTier,
         qual,
-        daily
+        daily,
+        songId
       );
     };
+
+    songSel.addEventListener('change', () => {
+      const nextSong = songSel.value as SongId;
+      const track = SONG_TRACKS[nextSong];
+      if (nextSong !== 'synth') {
+        keySel.value = track.defaultKey;
+        modeSel.value = track.defaultMode;
+      }
+      syncSettings(songSel);
+      trackEvent('fd_soundtrack_select', { song: nextSong });
+    });
 
     keySel.addEventListener('change', () => syncSettings(keySel));
     modeSel.addEventListener('change', () => syncSettings(modeSel));
     bpmSel.addEventListener('change', () => syncSettings(bpmSel));
     qualSels.forEach((s) => s.addEventListener('change', () => syncSettings(s)));
     dailyToggles.forEach((t) => t.addEventListener('change', () => syncSettings(t)));
+
+    cbToggles.forEach((t) => {
+      t.addEventListener('change', () => {
+        const next = t.checked;
+        cbToggles.forEach((other) => (other.checked = next));
+        this.game.setColorblindMode(next);
+        this.announce(next ? 'Colorblind-safe palette enabled' : 'Standard palette enabled');
+        trackEvent('fd_setting_change', { setting: 'colorblind', value: next });
+      });
+    });
+
+    calSliders.forEach((sl) => {
+      sl.addEventListener('input', () => {
+        const ms = Number(sl.value) || 0;
+        this.game.setCalibrationMs(ms);
+        syncCalibrationUI(ms);
+      });
+      sl.addEventListener('change', () => {
+        const ms = Number(sl.value) || 0;
+        this.announce(`Timing calibration set to ${ms} milliseconds`);
+      });
+    });
+
     syncSettings();
 
     const prefersReduced =
@@ -432,31 +643,133 @@ export class GameUI {
       });
     });
 
+    // Track Spotify & CTA link clicks organically
+    this.hudSpotifyEl.addEventListener('click', () => {
+      trackEvent('spotify_click', { song: songSel.value, placement: 'hud' });
+    });
+    this.scSpotifyEl.addEventListener('click', () => {
+      trackEvent('spotify_click', { song: this.lastSummary?.song || songSel.value, placement: 'scorecard' });
+    });
+    this.scXLink.addEventListener('click', () => {
+      trackEvent('share', {
+        method: 'x',
+        content_type: 'scorecard',
+        item_id: this.lastSummary?.dailyChallenge ? this.lastSummary.dailyLabel : 'challenge',
+      });
+    });
+
     this.root.addEventListener('click', (e) => {
+      const ctaEl = (e.target as HTMLElement).closest<HTMLElement>('[data-cta]');
+      if (ctaEl?.dataset.cta) {
+        trackEvent('cta_click', { cta_id: ctaEl.dataset.cta, placement: this.isEmbed ? 'embed' : 'standalone' });
+      }
+
       const target = (e.target as HTMLElement).closest<HTMLElement>('[data-action]');
       if (!target) return;
       const action = target.dataset.action;
 
-      if (action === 'start') {
+      if (action === 'pick-song' && target.dataset.song) {
+        const nextSong = target.dataset.song as SongId;
+        songSel.value = nextSong;
+        const track = SONG_TRACKS[nextSong];
+        if (nextSong !== 'synth') {
+          keySel.value = track.defaultKey;
+          modeSel.value = track.defaultMode;
+        }
+        syncSettings(songSel);
+        trackEvent('fd_soundtrack_select', { song: nextSong });
+      } else if (action === 'start') {
+        this.stopCalibrationTapper();
         syncSettings();
-        this.game.startRun();
+        void this.game.startRun();
+      } else if (action === 'replay') {
+        this.stopCalibrationTapper();
+        syncSettings();
+        trackEvent('replay_click', { song: songSel.value });
+        void this.game.startRun();
       } else if (action === 'resume' || action === 'pause') {
+        this.stopCalibrationTapper();
         this.game.togglePause();
       } else if (action === 'menu') {
+        this.stopCalibrationTapper();
         this.game.returnToMenu();
       } else if (action === 'mute') {
         const muted = this.game.toggleMute();
         this.muteBtn.textContent = muted ? 'MUTED' : 'SFX ON';
       } else if (action === 'strum') {
         this.game.triggerStrum();
-      } else if (action === 'install') {
-        void this.handleInstallClick();
       } else if (action === 'embed') {
         void this.copyEmbedSnippet();
+      } else if (action === 'install') {
+        void this.handleInstallClick();
       } else if (action === 'copy-score') {
         void this.copyScoreSummary();
+      } else if (action === 'tap-calibrate') {
+        this.handleTapCalibrate((ms) => syncCalibrationUI(ms));
       }
     });
+  }
+
+  private handleTapCalibrate(onApplied: (ms: number) => void): void {
+    if (!this.calActive) {
+      this.calActive = true;
+      this.calClickTimes = [];
+      this.calDeltasMs = [];
+      this.calBtnRefs.forEach((b) => (b.textContent = 'Tap on Beat (0/4)'));
+      this.announce('Metronome started. Tap the button four times on the beat.');
+
+      const fireClick = () => {
+        const t = this.game.playCalibrationClick();
+        if (t > 0) this.calClickTimes.push(t);
+        if (this.calClickTimes.length >= 10) {
+          this.stopCalibrationTapper();
+          this.showToast('Calibration timed out — try again');
+        }
+      };
+
+      fireClick();
+      this.calInterval = window.setInterval(fireClick, 600);
+      return;
+    }
+
+    const now = this.game.getAudioTime();
+    if (this.calClickTimes.length === 0 || now <= 0) return;
+
+    // Find closest scheduled metronome click
+    let bestDeltaSec = 999;
+    for (const ct of this.calClickTimes) {
+      const d = now - ct;
+      if (Math.abs(d) < Math.abs(bestDeltaSec)) {
+        bestDeltaSec = d;
+      }
+    }
+
+    const deltaMs = Math.max(-150, Math.min(150, Math.round(bestDeltaSec * 1000)));
+    this.calDeltasMs.push(deltaMs);
+    this.calBtnRefs.forEach((b) => (b.textContent = `Tap on Beat (${this.calDeltasMs.length}/4)`));
+
+    if (this.calDeltasMs.length >= 4) {
+      const sorted = [...this.calDeltasMs].sort((a, b) => a - b);
+      const median = Math.round((sorted[1] + sorted[2]) / 2);
+      // Negate measured player lateness so notes align cleanly with taps
+      const offsetMs = Math.max(-150, Math.min(150, Math.round(-median / 5) * 5));
+      this.stopCalibrationTapper();
+      this.game.setCalibrationMs(offsetMs);
+      onApplied(offsetMs);
+      this.showToast(`Calibration saved: ${offsetMs > 0 ? '+' : ''}${offsetMs} ms`);
+      this.announce(`Timing calibrated to ${offsetMs} milliseconds.`);
+    }
+  }
+
+  private stopCalibrationTapper(): void {
+    if (this.calInterval) {
+      window.clearInterval(this.calInterval);
+      this.calInterval = 0;
+    }
+    this.calActive = false;
+    this.calClickTimes = [];
+    this.calDeltasMs = [];
+    this.calBtnRefs.forEach((b) => (b.textContent = 'Tap to Calibrate'));
   }
 
   private updateHud(snap: HudSnapshot): void {
@@ -466,16 +779,41 @@ export class GameUI {
     this.gameoverOverlay.dataset.hidden = snap.phase === 'gameover' ? 'false' : 'true';
     this.contextLostEl.dataset.show = snap.contextLost ? 'true' : 'false';
 
+    if (snap.phase !== this.lastPhase) {
+      this.lastPhase = snap.phase;
+      const track = SONG_TRACKS[snap.settings.song];
+      if (snap.phase === 'playing') {
+        this.announce(`Run started: ${track.title} at ${snap.activeBpm} BPM.`);
+      } else if (snap.phase === 'paused') {
+        this.announce('Game paused.');
+      }
+    }
+
+    this.startBtnEl.disabled = snap.audioLoading;
+    this.startBtnEl.textContent = snap.audioLoading ? 'Loading Track…' : 'Play';
+
     // Always keep mute button synced (covers keyboard [M] toggle)
     this.muteBtn.textContent = snap.muted ? 'MUTED' : 'SFX ON';
 
+    const track = SONG_TRACKS[snap.settings.song];
     this.scoreEl.textContent = snap.score.toLocaleString();
     this.comboEl.textContent = `${snap.combo} combo`;
     this.multEl.textContent = snap.overdriveActive ? '8x OD' : `${snap.multiplier}x`;
     this.multEl.dataset.overdrive = snap.overdriveActive ? 'true' : 'false';
     this.timerEl.textContent = snap.timeRemaining.toFixed(1);
-    this.keyLabelEl.textContent = `${snap.settings.key} ${snap.settings.mode} · ${snap.settings.bpm} BPM${snap.settings.dailyChallenge ? ' · DAILY' : ''}`;
+    this.keyLabelEl.textContent =
+      snap.settings.song === 'synth'
+        ? `${snap.settings.key} ${snap.settings.mode} · ${snap.activeBpm} BPM${snap.settings.dailyChallenge ? ' · DAILY' : ''}`
+        : `${track.title} · ${snap.activeBpm} BPM${snap.settings.dailyChallenge ? ' · DAILY' : ''}`;
     this.sectionEl.textContent = snap.section;
+
+    if (track.spotifyUrl) {
+      this.hudSpotifyEl.href = track.spotifyUrl;
+      this.hudSpotifyEl.textContent = `Now Playing: ${track.title} — Listen on Spotify ↗`;
+      this.hudSpotifyEl.dataset.show = 'true';
+    } else {
+      this.hudSpotifyEl.dataset.show = 'false';
+    }
 
     if (snap.targetScore) {
       const beaten = snap.score >= snap.targetScore;
@@ -492,6 +830,9 @@ export class GameUI {
       this.lastBannerSeq = snap.banner.seq;
       this.bannerEl.textContent = snap.banner.text;
       this.bannerEl.dataset.show = 'true';
+      if (snap.banner.text.includes('COMBO') || snap.banner.text === 'OVERDRIVE') {
+        this.announce(snap.banner.text);
+      }
       window.clearTimeout(this.bannerTimer);
       this.bannerTimer = window.setTimeout(() => {
         this.bannerEl.dataset.show = 'false';
@@ -524,11 +865,16 @@ export class GameUI {
 
     this.lanePills.forEach((pill, i) => {
       pill.dataset.active = i === snap.activeLane ? 'true' : 'false';
+      const baseLbl = APP_CONFIG.laneLabels[i];
+      pill.textContent = snap.colorblindMode
+        ? `${APP_CONFIG.colorblindLaneSymbols[i]} ${baseLbl}`
+        : baseLbl;
     });
   }
 
   private showScorecard(summary: RunSummary): void {
     this.lastSummary = summary;
+    const track = SONG_TRACKS[summary.song];
     this.scGradeEl.textContent = summary.grade;
     this.scScoreEl.textContent = summary.score.toLocaleString();
     this.scBestEl.textContent = `Best: ${summary.personalBest.toLocaleString()}`;
@@ -536,31 +882,54 @@ export class GameUI {
     this.scComboEl.textContent = String(summary.maxCombo);
     this.scAccEl.textContent = `${summary.accuracy}%`;
     this.scHitsEl.textContent = String(summary.hits);
-    this.scMetaEl.textContent = `${summary.key} ${summary.mode} · ${summary.bpm} BPM${summary.dailyChallenge ? ` · Daily ${summary.dailyLabel}` : ''}`;
+    this.scMetaEl.textContent =
+      summary.song === 'synth'
+        ? `${summary.key} ${summary.mode} · ${summary.bpm} BPM${summary.dailyChallenge ? ` · Daily ${summary.dailyLabel}` : ''}`
+        : `${track.title} · ${summary.bpm} BPM${summary.dailyChallenge ? ` · Daily ${summary.dailyLabel}` : ''}`;
     this.scPerfEl.textContent = String(summary.perfectCount);
     this.scGreatEl.textContent = String(summary.greatCount);
     this.scGoodEl.textContent = String(summary.goodCount);
     this.scMissEl.textContent = String(summary.misses);
 
+    if (track.spotifyUrl) {
+      this.scSpotifyEl.href = track.spotifyUrl;
+      this.scSpotifyEl.textContent = `Now Playing: ${track.title} by ${track.artist} — Listen on Spotify ↗`;
+      this.scSpotifyEl.dataset.show = 'true';
+    } else {
+      this.scSpotifyEl.dataset.show = 'false';
+    }
+
     const tweetText = this.formatShareText(summary);
     this.scXLink.href = `https://twitter.com/intent/tweet?text=${encodeURIComponent(tweetText)}&hashtags=${encodeURIComponent(APP_CONFIG.xShareHashtags)}`;
+
+    this.announce(
+      `Run complete. Grade ${summary.grade}. Final score ${summary.score.toLocaleString()}, max combo ${summary.maxCombo}, accuracy ${summary.accuracy} percent.`
+    );
   }
 
   private buildChallengeUrl(s: RunSummary): string {
-    const url = new URL(window.location.href);
-    url.search = '';
-    url.searchParams.set('key', s.key);
-    url.searchParams.set('mode', s.mode);
-    url.searchParams.set('bpm', String(s.bpm));
-    if (s.dailyChallenge) url.searchParams.set('daily', '1');
+    const url = new URL(APP_CONFIG.canonicalUrl);
+    url.searchParams.set('mode', s.dailyChallenge ? 'daily' : 'challenge');
+    url.searchParams.set('song', s.song);
+    url.searchParams.set('seed', String(s.seed));
+    if (s.dailyChallenge) {
+      url.searchParams.set('date', s.dailyLabel);
+    }
+    if (s.song === 'synth') {
+      url.searchParams.set('key', s.key);
+      url.searchParams.set('scale', s.mode);
+      url.searchParams.set('bpm', String(s.bpm));
+    }
     url.searchParams.set('target', String(s.score));
     return url.toString();
   }
 
   private formatShareText(s: RunSummary): string {
+    const track = SONG_TRACKS[s.song];
     const dailyTag = s.dailyChallenge ? ` [Daily ${s.dailyLabel}]` : '';
+    const songTag = s.song === 'synth' ? `${s.key} ${s.mode} ${s.bpm} BPM` : `${track.title} (${s.bpm} BPM)`;
     const challengeUrl = this.buildChallengeUrl(s);
-    return `${APP_CONFIG.title}${dailyTag} [${s.grade}] — ${s.score.toLocaleString()} pts | ${s.maxCombo} combo | ${s.accuracy}% acc (${s.perfectCount}P/${s.greatCount}Gr/${s.goodCount}G/${s.misses}M) · ${s.key} ${s.mode} ${s.bpm} BPM\nBeat my score: ${challengeUrl}`;
+    return `${APP_CONFIG.title}${dailyTag} [${s.grade}] — ${s.score.toLocaleString()} pts | ${s.maxCombo} combo | ${s.accuracy}% acc (${s.perfectCount}P/${s.greatCount}Gr/${s.goodCount}G/${s.misses}M) · ${songTag}\nBeat my score: ${challengeUrl}`;
   }
 
   private async copyScoreSummary(): Promise<void> {
@@ -568,6 +937,11 @@ export class GameUI {
     try {
       await navigator.clipboard.writeText(this.formatShareText(this.lastSummary));
       this.showToast('Challenge link & scorecard copied');
+      trackEvent('share', {
+        method: 'copy',
+        content_type: 'scorecard',
+        item_id: this.lastSummary.dailyChallenge ? this.lastSummary.dailyLabel : 'challenge',
+      });
     } catch {
       this.showToast('Could not access clipboard');
     }
@@ -636,6 +1010,7 @@ export class GameUI {
   }
 
   public dispose(): void {
+    this.stopCalibrationTapper();
     window.clearTimeout(this.toastTimer);
     window.clearTimeout(this.timingTimer);
     window.clearTimeout(this.bannerTimer);

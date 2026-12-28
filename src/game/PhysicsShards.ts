@@ -1,27 +1,43 @@
-import RAPIER from '@dimforge/rapier3d-compat';
 import * as THREE from 'three';
 
-interface Shard {
-  body: RAPIER.RigidBody;
-  color: THREE.Color;
+interface KinematicShard {
+  active: boolean;
+  px: number;
+  py: number;
+  pz: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  rx: number;
+  ry: number;
+  rz: number;
+  avx: number;
+  avy: number;
+  avz: number;
   scale: number;
   life: number;
   maxLife: number;
+  color: THREE.Color;
 }
 
+const GRAVITY = -19.6;
+const DECK_Y = -0.12;
+const DECK_HALF_W = 5.4;
+const DECK_MIN_Z = -60;
+const DECK_MAX_Z = 24;
+
 /**
- * Rapier WASM physics manager using a single InstancedMesh for
- * dynamic bouncing shards — keeping total shard rendering at 1 draw call.
+ * Lightweight zero-GC pooled InstancedMesh kinematic shard system.
+ * Replaces Rapier WASM (~2 MB) with instant boot, 1 draw call, and deck bounce physics.
  */
 export class PhysicsShards {
-  private world: RAPIER.World | null = null;
-  private shards: Shard[] = [];
+  private pool: KinematicShard[] = [];
+  private cursor = 0;
   private maxShards = 64;
   private scene: THREE.Scene;
   private instancedMesh: THREE.InstancedMesh;
   private dummy = new THREE.Object3D();
   private zeroMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
-  private initialized = false;
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -39,8 +55,27 @@ export class PhysicsShards {
     this.instancedMesh.frustumCulled = false;
 
     for (let i = 0; i < this.maxShards; i++) {
+      this.pool.push({
+        active: false,
+        px: 0,
+        py: -10,
+        pz: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        rx: 0,
+        ry: 0,
+        rz: 0,
+        avx: 0,
+        avy: 0,
+        avz: 0,
+        scale: 1,
+        life: 0,
+        maxLife: 1,
+        color: new THREE.Color(0xf4a261),
+      });
       this.instancedMesh.setMatrixAt(i, this.zeroMatrix);
-      this.instancedMesh.setColorAt(i, new THREE.Color(0xf4a261));
+      this.instancedMesh.setColorAt(i, this.pool[i].color);
     }
     this.instancedMesh.instanceMatrix.needsUpdate = true;
     if (this.instancedMesh.instanceColor) {
@@ -50,20 +85,8 @@ export class PhysicsShards {
     this.scene.add(this.instancedMesh);
   }
 
-  public async init(): Promise<void> {
-    if (this.initialized) return;
-    await RAPIER.init();
-    this.world = new RAPIER.World({ x: 0, y: -19.6, z: 0 });
-
-    // Static highway deck collider so shattered shards bounce across the 6 strings
-    const deckDesc = RAPIER.RigidBodyDesc.fixed().setTranslation(0, -0.35, -18);
-    const deckBody = this.world.createRigidBody(deckDesc);
-    const deckCollider = RAPIER.ColliderDesc.cuboid(5.4, 0.22, 42)
-      .setRestitution(0.62)
-      .setFriction(0.32);
-    this.world.createCollider(deckCollider, deckBody);
-
-    this.initialized = true;
+  public init(): Promise<void> {
+    return Promise.resolve();
   }
 
   public spawnBurst(
@@ -72,101 +95,104 @@ export class PhysicsShards {
     count: number,
     intensity = 1.0
   ): void {
-    if (!this.world) return;
-
     for (let i = 0; i < count; i++) {
-      if (this.shards.length >= this.maxShards) {
-        const oldest = this.shards.shift();
-        if (oldest) {
-          this.world.removeRigidBody(oldest.body);
-        }
-      }
+      const s = this.pool[this.cursor];
+      this.cursor = (this.cursor + 1) % this.maxShards;
 
       const angle = Math.random() * Math.PI * 2;
       const spread = (1.6 + Math.random() * 4.4) * intensity;
-      const vx = Math.cos(angle) * spread;
-      const vy = (3.4 + Math.random() * 5.8) * intensity;
-      const vz = Math.sin(angle) * spread - (2.0 + Math.random() * 4.0) * intensity;
 
-      const bodyDesc = RAPIER.RigidBodyDesc.dynamic()
-        .setTranslation(
-          origin.x + (Math.random() - 0.5) * 0.35,
-          origin.y + 0.15 + Math.random() * 0.2,
-          origin.z + (Math.random() - 0.5) * 0.35
-        )
-        .setLinvel(vx, vy, vz)
-        .setAngvel({
-          x: (Math.random() - 0.5) * 14,
-          y: (Math.random() - 0.5) * 14,
-          z: (Math.random() - 0.5) * 14,
-        });
-
-      const body = this.world.createRigidBody(bodyDesc);
-      const colliderDesc = RAPIER.ColliderDesc.ball(0.11)
-        .setRestitution(0.68)
-        .setFriction(0.28)
-        .setDensity(1.2);
-      this.world.createCollider(colliderDesc, body);
-
-      this.shards.push({
-        body,
-        color: new THREE.Color(colorHex),
-        scale: 0.72 + Math.random() * 1.15,
-        life: 0,
-        maxLife: 1.05 + Math.random() * 0.65,
-      });
+      s.active = true;
+      s.px = origin.x + (Math.random() - 0.5) * 0.35;
+      s.py = origin.y + 0.15 + Math.random() * 0.2;
+      s.pz = origin.z + (Math.random() - 0.5) * 0.35;
+      s.vx = Math.cos(angle) * spread;
+      s.vy = (3.4 + Math.random() * 5.8) * intensity;
+      s.vz = Math.sin(angle) * spread - (2.0 + Math.random() * 4.0) * intensity;
+      s.rx = Math.random() * Math.PI;
+      s.ry = Math.random() * Math.PI;
+      s.rz = Math.random() * Math.PI;
+      s.avx = (Math.random() - 0.5) * 14;
+      s.avy = (Math.random() - 0.5) * 14;
+      s.avz = (Math.random() - 0.5) * 14;
+      s.scale = 0.72 + Math.random() * 1.15;
+      s.life = 0;
+      s.maxLife = 1.05 + Math.random() * 0.65;
+      s.color.setHex(colorHex);
     }
   }
 
   public step(dt: number): void {
-    if (!this.world) return;
-    this.world.timestep = Math.min(dt, 1 / 30);
-    this.world.step();
-
-    for (let i = this.shards.length - 1; i >= 0; i--) {
-      const s = this.shards[i];
-      s.life += dt;
-      if (s.life >= s.maxLife) {
-        this.world.removeRigidBody(s.body);
-        this.shards.splice(i, 1);
-      }
-    }
+    const clampedDt = Math.min(dt, 1 / 24);
+    let anyActive = false;
 
     for (let i = 0; i < this.maxShards; i++) {
-      if (i < this.shards.length) {
-        const s = this.shards[i];
-        const t = s.body.translation();
-        const r = s.body.rotation();
-        const remain = 1 - s.life / s.maxLife;
-        const sc = s.scale * Math.min(1, remain * 2.2);
-
-        this.dummy.position.set(t.x, t.y, t.z);
-        this.dummy.quaternion.set(r.x, r.y, r.z, r.w);
-        this.dummy.scale.set(sc, sc * 0.72, sc * 1.32);
-        this.dummy.updateMatrix();
-        this.instancedMesh.setMatrixAt(i, this.dummy.matrix);
-        this.instancedMesh.setColorAt(i, s.color);
-      } else {
+      const s = this.pool[i];
+      if (!s.active) {
         this.instancedMesh.setMatrixAt(i, this.zeroMatrix);
+        continue;
       }
+
+      s.life += clampedDt;
+      if (s.life >= s.maxLife) {
+        s.active = false;
+        this.instancedMesh.setMatrixAt(i, this.zeroMatrix);
+        continue;
+      }
+
+      anyActive = true;
+      s.vy += GRAVITY * clampedDt;
+      s.px += s.vx * clampedDt;
+      s.py += s.vy * clampedDt;
+      s.pz += s.vz * clampedDt;
+
+      // Bounce off the floating 6-string highway deck
+      if (
+        s.py < DECK_Y &&
+        Math.abs(s.px) <= DECK_HALF_W &&
+        s.pz >= DECK_MIN_Z &&
+        s.pz <= DECK_MAX_Z
+      ) {
+        s.py = DECK_Y;
+        if (Math.abs(s.vy) > 0.35) {
+          s.vy = -s.vy * 0.62;
+        } else {
+          s.vy = 0;
+        }
+        s.vx *= 0.8;
+        s.vz *= 0.8;
+        s.avx *= 0.85;
+        s.avy *= 0.85;
+        s.avz *= 0.85;
+      }
+
+      s.rx += s.avx * clampedDt;
+      s.ry += s.avy * clampedDt;
+      s.rz += s.avz * clampedDt;
+
+      const remain = 1 - s.life / s.maxLife;
+      const sc = s.scale * Math.min(1, remain * 2.2);
+
+      this.dummy.position.set(s.px, s.py, s.pz);
+      this.dummy.rotation.set(s.rx, s.ry, s.rz);
+      this.dummy.scale.set(sc, sc * 0.72, sc * 1.32);
+      this.dummy.updateMatrix();
+      this.instancedMesh.setMatrixAt(i, this.dummy.matrix);
+      this.instancedMesh.setColorAt(i, s.color);
     }
 
     this.instancedMesh.instanceMatrix.needsUpdate = true;
-    if (this.instancedMesh.instanceColor) {
+    if (anyActive && this.instancedMesh.instanceColor) {
       this.instancedMesh.instanceColor.needsUpdate = true;
     }
   }
 
   public clear(): void {
-    if (this.world) {
-      for (const s of this.shards) {
-        this.world.removeRigidBody(s.body);
-      }
-    }
-    this.shards = [];
     for (let i = 0; i < this.maxShards; i++) {
+      this.pool[i].active = false;
       this.instancedMesh.setMatrixAt(i, this.zeroMatrix);
     }
+    this.cursor = 0;
     this.instancedMesh.instanceMatrix.needsUpdate = true;
   }
 

@@ -5,6 +5,21 @@ All notable changes to Fretline Drift are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-27
+
+### Added
+- **3 Original Songs by David Sandy:** Added loudness-normalized (EBU R128 -14 LUFS, 128 kbps stereo) MP3 tracks in `public/audio/`: **Floor** (126 BPM, 3.64 MiB), **Threadbare** (101 BPM, 2.78 MiB), and **You Are My Refuge** (75 BPM, 4.35 MiB), plus **Synth Jam** procedural Web Audio mode.
+- **Song Selector & Organic Spotify Links:** Added 4-track Song Selector on the menu and clean "Now Playing — Listen on Spotify" links in the HUD and end-of-run scorecard.
+- **AudioContext Master Clock & Fixed-ms Hit Windows:** Replaced frame-driven beat timers with `AudioContext.currentTime` lookahead scheduling and fixed-millisecond hit windows (50 ms Perfect, 100 ms Great, 145 ms Good) so Overdrive and higher BPMs never shrink hit windows and hit-stop never drifts song time.
+- **Timing Calibration:** Added persisted audio offset calibration (`-150 ms` to `+150 ms` slider plus interactive 4-beat Tap-to-Calibrate metronome) in Options and Pause menus.
+- **Colorblind-Safe Mode & ADA Accessibility:** Added persisted Okabe-Ito colorblind-safe palette with distinct bass/treble note geometry and lane symbols, removed `user-scalable=no`, restored `:focus-visible` rings, raised HUD label floor to 12 px, and added an `aria-live="polite"` status announcer.
+- **Canonical URL & GA4 Telemetry:** Added `<link rel="canonical" href="https://sandymusiclab.com/tools/fretline-drift/">` and same-origin GA4 event tracking (`level_start`, `level_end`, `post_score`, `share`, `replay_click`, `spotify_click`, `cta_click`).
+
+### Changed
+- **Removed 2 MB Rapier WASM (`@dimforge/rapier3d-compat`):** Replaced with a zero-GC pooled `THREE.InstancedMesh` kinematic shard system, cutting total JS/WASM bundle size by 75.25% (from 2,706,399 bytes to 669,878 bytes) for instant boot.
+- **Daily Challenge & Challenge Share Links:** Switched Daily Challenge rollover to local calendar date with unsigned 32-bit FNV-1a + Mulberry32 seeding, included `mode`, `seed`, `date`, `song`, and `target` in every share URL, and pointed share links to `https://sandymusiclab.com/tools/fretline-drift/`.
+- **Service Worker & Cache Headers:** Versioned `public/sw.js` cache to `fretline-drift-v1.2.0`, excluded `sw.js` from immutable caching in `.htaccess`, and avoided precaching large MP3s during SW install.
+
 ## [Unreleased]
 
 ## [1.1.0] - 2026-12-27

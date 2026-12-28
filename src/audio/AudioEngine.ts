@@ -1,4 +1,5 @@
-import type { BpmTier, MusicalKey, MusicalMode, SongSection } from '../types';
+import { SONG_TRACKS } from '../config';
+import type { MusicalKey, MusicalMode, SongId, SongSection } from '../types';
 
 const KEY_TO_MIDI: Record<MusicalKey, number> = {
   C: 48, // C3
@@ -48,8 +49,17 @@ export class AudioEngine {
   private muted = false;
   private key: MusicalKey = 'D';
   private mode: MusicalMode = 'Major';
-  private bpm: BpmTier = 118;
+  private bpm = 118;
   private chordIndex = 0;
+
+  // Real MP3 track playback state (synced to AudioContext.currentTime)
+  private songBuffers = new Map<SongId, AudioBuffer>();
+  private songLoading = new Map<SongId, Promise<AudioBuffer | null>>();
+  private trackSource: AudioBufferSourceNode | null = null;
+  private trackGain: GainNode | null = null;
+  private trackOffset = 0;
+  private trackStartCtxTime = 0;
+  private trackPlaying = false;
 
   public unlock(): void {
     if (!this.ctx) {
@@ -68,6 +78,10 @@ export class AudioEngine {
 
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = this.muted ? 0 : 0.72;
+
+      this.trackGain = this.ctx.createGain();
+      this.trackGain.gain.value = 0.84;
+      this.trackGain.connect(this.masterGain);
 
       // Gentle 32Hz high-pass to keep sub rumble clean on phones & monitors
       const subHP = this.ctx.createBiquadFilter();
@@ -137,7 +151,7 @@ export class AudioEngine {
     }
   }
 
-  public setSettings(key: MusicalKey, mode: MusicalMode, bpm: BpmTier): void {
+  public setSettings(key: MusicalKey, mode: MusicalMode, bpm: number): void {
     this.key = key;
     this.mode = mode;
     this.bpm = bpm;
@@ -159,6 +173,156 @@ export class AudioEngine {
 
   public resetProgression(): void {
     this.chordIndex = 0;
+  }
+
+  public getCurrentTime(): number {
+    return this.ctx ? this.ctx.currentTime : 0;
+  }
+
+  public getOutputLatency(): number {
+    if (!this.ctx) return 0;
+    const base = typeof this.ctx.baseLatency === 'number' ? this.ctx.baseLatency : 0;
+    const out =
+      typeof (this.ctx as unknown as { outputLatency?: number }).outputLatency === 'number'
+        ? (this.ctx as unknown as { outputLatency: number }).outputLatency
+        : 0;
+    return Math.min(0.25, Math.max(0, base + out));
+  }
+
+  public hasSongLoaded(songId: SongId): boolean {
+    if (songId === 'synth') return true;
+    return this.songBuffers.has(songId);
+  }
+
+  public async preloadSong(songId: SongId): Promise<boolean> {
+    const track = SONG_TRACKS[songId];
+    if (!track || !track.audioUrl) return true;
+    if (this.songBuffers.has(songId)) return true;
+
+    this.unlock();
+    if (!this.ctx) return false;
+
+    const existing = this.songLoading.get(songId);
+    if (existing) {
+      const buf = await existing;
+      return Boolean(buf);
+    }
+
+    const promise = (async (): Promise<AudioBuffer | null> => {
+      try {
+        const res = await fetch(track.audioUrl!);
+        if (!res.ok) return null;
+        const arr = await res.arrayBuffer();
+        if (!this.ctx) return null;
+        const decoded = await this.ctx.decodeAudioData(arr);
+        this.songBuffers.set(songId, decoded);
+        return decoded;
+      } catch {
+        return null;
+      } finally {
+        this.songLoading.delete(songId);
+      }
+    })();
+
+    this.songLoading.set(songId, promise);
+    const buf = await promise;
+    return Boolean(buf);
+  }
+
+  public startTrack(songId: SongId, offsetSec = 0): boolean {
+    this.stopTrack();
+    if (songId === 'synth' || !this.ctx || !this.trackGain) return false;
+    const buf = this.songBuffers.get(songId);
+    if (!buf) return false;
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(this.trackGain);
+
+    const safeOffset = Math.max(0, Math.min(buf.duration - 0.1, offsetSec));
+    const startAt = this.ctx.currentTime;
+    src.start(startAt, safeOffset);
+
+    this.trackSource = src;
+    this.trackOffset = safeOffset;
+    this.trackStartCtxTime = startAt - safeOffset;
+    this.trackPlaying = true;
+    src.onended = () => {
+      if (this.trackSource === src) {
+        this.trackPlaying = false;
+        this.trackSource = null;
+      }
+    };
+    return true;
+  }
+
+  public pauseTrack(): void {
+    if (!this.trackPlaying || !this.ctx) return;
+    this.trackOffset = Math.max(0, this.ctx.currentTime - this.trackStartCtxTime);
+    if (this.trackSource) {
+      try {
+        this.trackSource.onended = null;
+        this.trackSource.stop();
+        this.trackSource.disconnect();
+      } catch {
+        // Ignore already-stopped source
+      }
+      this.trackSource = null;
+    }
+    this.trackPlaying = false;
+  }
+
+  public resumeTrack(songId: SongId): boolean {
+    if (songId === 'synth') return false;
+    return this.startTrack(songId, this.trackOffset);
+  }
+
+  public stopTrack(): void {
+    if (this.trackSource) {
+      try {
+        this.trackSource.onended = null;
+        this.trackSource.stop();
+        this.trackSource.disconnect();
+      } catch {
+        // Ignore already-stopped source
+      }
+      this.trackSource = null;
+    }
+    this.trackOffset = 0;
+    this.trackPlaying = false;
+  }
+
+  public isTrackPlaying(): boolean {
+    return this.trackPlaying;
+  }
+
+  public getTrackTime(): number {
+    if (!this.ctx) return this.trackOffset;
+    if (this.trackPlaying) {
+      return Math.max(0, this.ctx.currentTime - this.trackStartCtxTime);
+    }
+    return this.trackOffset;
+  }
+
+  public playCalibrationClick(when?: number): number {
+    this.unlock();
+    if (!this.ctx || !this.masterGain) return 0;
+    const t = when ?? this.ctx.currentTime + 0.01;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(1040, t);
+    osc.frequency.exponentialRampToValueAtTime(520, t + 0.045);
+
+    gain.gain.setValueAtTime(0.001, t);
+    gain.gain.linearRampToValueAtTime(this.muted ? 0 : 0.42, t + 0.003);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.06);
+
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.07);
+    return t;
   }
 
   private getDottedEighth(): number {
@@ -187,8 +351,18 @@ export class AudioEngine {
   }
 
   public triggerBeat(beatIndex: number, overdrive: boolean, section: SongSection = 'VERSE'): void {
+    if (!this.ctx) return;
+    this.triggerBeatAt(this.ctx.currentTime, beatIndex, overdrive, section);
+  }
+
+  public triggerBeatAt(
+    when: number,
+    beatIndex: number,
+    overdrive: boolean,
+    section: SongSection = 'VERSE'
+  ): void {
     if (!this.ctx || !this.masterGain || this.muted) return;
-    const now = this.ctx.currentTime;
+    const now = Math.max(this.ctx.currentTime, when);
     const beatInBar = beatIndex % 4;
     const isBig = section === 'CHORUS' || section === 'FINALE' || overdrive;
 

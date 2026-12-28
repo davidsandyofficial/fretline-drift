@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { AudioEngine } from '../audio/AudioEngine';
-import { APP_CONFIG } from '../config';
+import { accuracyBucket, trackEvent } from '../analytics';
+import { APP_CONFIG, SONG_TRACKS } from '../config';
 import { CANYON_FRAGMENT_SHADER, CANYON_VERTEX_SHADER } from '../shaders/canyonShader';
 import { CLOUD_FRAGMENT_SHADER, CLOUD_VERTEX_SHADER } from '../shaders/cloudShader';
 import { HIGHWAY_FRAGMENT_SHADER, HIGHWAY_VERTEX_SHADER } from '../shaders/highwayShader';
@@ -16,13 +17,21 @@ import type {
   QualityTier,
   RunSettings,
   RunSummary,
+  SongId,
   SongSection,
   TimingDrift,
   TimingFeedback,
   TimingGrade,
 } from '../types';
 import { BIOME_PALETTES, OVERDRIVE_PALETTE } from './BiomePalettes';
-import { ChartGenerator, getSongSection, getTodayDailyLabel } from './ChartGenerator';
+import {
+  ChartGenerator,
+  generateRandomSeed,
+  getDailySeed,
+  getSongSection,
+  getTodayDailyLabel,
+  isValidDateLabel,
+} from './ChartGenerator';
 import { PhysicsShards } from './PhysicsShards';
 import { createProceduralTextures, type ProceduralTextureSet } from './ProceduralTextures';
 import { RenderPipeline } from './RenderPipeline';
@@ -35,6 +44,8 @@ interface NoteEntity {
   id: number;
   kind: NoteKind;
   lane: number;
+  targetTime: number;
+  lengthSec: number;
   z: number;
   lengthWorld: number;
   mesh: THREE.Object3D;
@@ -70,9 +81,22 @@ function computeGrade(accuracy: number, score: number, perfectRatio: number): 'S
   return 'C';
 }
 
-function pbKey(mode: MusicalMode, bpm: BpmTier, daily: boolean): string {
-  return `sml_fd_pb_${mode}_${bpm}_${daily ? 'daily' : 'free'}`;
+function pbKey(song: SongId, mode: MusicalMode, bpm: number, daily: boolean): string {
+  return `sml_fd_pb_${song}_${mode}_${bpm}_${daily ? 'daily' : 'free'}`;
 }
+
+// Fixed-ms rhythm hit windows (independent of scroll speed, BPM, or Overdrive)
+const PERFECT_MS = 50;
+const GREAT_MS = 100;
+const PASSIVE_EARLY_MS = -75;
+const PASSIVE_LATE_MS = 115; // includes ~60ms coyote time for lane changes
+const STRUM_WINDOW_MS = 145;
+const MISS_AFTER_MS = 155;
+
+const CB_BASS_HEX = 0x56b4e9; // Okabe-Ito sky blue
+const CB_TREBLE_HEX = 0xe69f00; // Okabe-Ito orange
+const CB_CHORD_HEX = 0xf0e442; // Okabe-Ito yellow
+const CB_OBSTACLE_HEX = 0xcc79a7; // Okabe-Ito reddish purple
 
 export class FretlineGame {
   private container: HTMLElement;
@@ -82,7 +106,7 @@ export class FretlineGame {
   private audio = new AudioEngine();
   private shards: PhysicsShards;
   private textures: ProceduralTextureSet;
-  private chart = new ChartGenerator(false);
+  private chart = new ChartGenerator();
 
   private pipeline!: RenderPipeline;
   private shadowRig!: ShadowRig;
@@ -147,6 +171,7 @@ export class FretlineGame {
 
   // Shared geometries & cached materials (zero per-note/per-arch allocation leaks)
   private gemGeo = new THREE.OctahedronGeometry(0.46, 0);
+  private trebleBoxGeo = new THREE.BoxGeometry(0.64, 0.64, 0.64);
   private sustainUnitGeo = new THREE.BoxGeometry(0.32, 0.14, 1);
   private chordGeo = new THREE.BoxGeometry(HIGHWAY_WIDTH * 0.92, 0.24, 0.42);
   private chordBeamGeo = new THREE.PlaneGeometry(HIGHWAY_WIDTH * 0.92, 8.5);
@@ -172,6 +197,7 @@ export class FretlineGame {
   // Game state
   private phase: GamePhase = 'menu';
   private settings: RunSettings = {
+    song: 'floor',
     key: 'D',
     mode: 'Major',
     bpm: 118,
@@ -179,7 +205,22 @@ export class FretlineGame {
     dailyChallenge: false,
   };
   private dailyLabel = getTodayDailyLabel();
+  private customSeed: number | null = null;
+  private currentSeed = generateRandomSeed();
   private targetScore: number | null = null;
+  private audioLoading = false;
+  private calibrationMs = 0;
+  private colorblindMode = false;
+
+  // AudioContext master rhythm clock state
+  private runStartAudioTime = 0;
+  private pausedAudioAccum = 0;
+  private pauseStartAudioTime = 0;
+  private songTime = 0;
+  private nextSpawnBeat = 0;
+  private nextAudioBeat = 0;
+  private lastVisualBeat = -1;
+  private usingRealTrack = false;
   private section: SongSection = 'INTRO';
   private lastSection: SongSection = 'INTRO';
   private score = 0;
@@ -200,8 +241,6 @@ export class FretlineGame {
   private overdriveTimer = 0;
   private runTime = 0;
   private finaleCoastTimer = 0;
-  private beatTimer = 0;
-  private beatIndex = 0;
   private beatPulse = 0;
   private kickPhase = 0;
   private scrollOffset = 0;
@@ -271,7 +310,22 @@ export class FretlineGame {
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.domElement.className = 'sml-game-canvas';
+    this.renderer.domElement.setAttribute('role', 'img');
+    this.renderer.domElement.setAttribute(
+      'aria-label',
+      'Fretline Drift 3D 6-string guitar highway rhythm game canvas'
+    );
     container.appendChild(this.renderer.domElement);
+
+    try {
+      const savedCal = Number(localStorage.getItem('sml_fd_calibration_ms'));
+      if (Number.isFinite(savedCal)) {
+        this.calibrationMs = Math.max(-150, Math.min(150, Math.round(savedCal)));
+      }
+      this.colorblindMode = localStorage.getItem('sml_fd_colorblind') === '1';
+    } catch {
+      // Ignore storage restrictions
+    }
 
     this.textures = createProceduralTextures(this.renderer);
     this.scene.environment = this.textures.envMap;
@@ -841,11 +895,20 @@ export class FretlineGame {
     arr[o + 5] = zStart + len;
   }
 
+  public getActiveBpm(): number {
+    const track = SONG_TRACKS[this.settings.song];
+    return this.settings.song === 'synth' ? this.settings.bpm : track.bpm;
+  }
+
+  private getBaseScrollSpeed(): number {
+    const bpmScale = Math.max(0.75, this.getActiveBpm() / 118);
+    return 32 * bpmScale;
+  }
+
   private getScrollSpeed(): number {
-    const bpmScale = this.settings.bpm / 118;
     const sectionBoost =
       this.section === 'CHORUS' || this.section === 'FINALE' ? 4 : this.section === 'BRIDGE' ? 1.5 : 0;
-    return 32 * bpmScale + sectionBoost + (this.overdriveActive ? 10 : 0);
+    return this.getBaseScrollSpeed() + sectionBoost + (this.overdriveActive ? 10 : 0);
   }
 
   private getMultiplier(): number {
@@ -906,18 +969,21 @@ export class FretlineGame {
     mode: MusicalMode,
     bpm: BpmTier,
     quality?: QualityTier,
-    dailyChallenge?: boolean
+    dailyChallenge?: boolean,
+    song?: SongId
   ): void {
     const nextQuality = quality ?? this.settings.quality;
     const qualityChanged = nextQuality !== this.settings.quality;
+    const nextSong = song ?? this.settings.song;
     this.settings = {
+      song: nextSong,
       key,
       mode,
       bpm,
       quality: nextQuality,
       dailyChallenge: dailyChallenge ?? this.settings.dailyChallenge,
     };
-    this.audio.setSettings(key, mode, bpm);
+    this.audio.setSettings(key, mode, this.getActiveBpm());
     if (qualityChanged) {
       this.pipeline.setTier(nextQuality);
       this.shadowRig.applyTier(nextQuality);
@@ -936,6 +1002,52 @@ export class FretlineGame {
     this.emitHud();
   }
 
+  public setChallengeSeed(seed: number | null, dateLabel?: string): void {
+    this.customSeed = seed && seed > 0 ? (seed >>> 0) : null;
+    if (isValidDateLabel(dateLabel)) {
+      this.dailyLabel = dateLabel;
+    } else {
+      this.dailyLabel = getTodayDailyLabel();
+    }
+    this.emitHud();
+  }
+
+  public setCalibrationMs(ms: number): void {
+    this.calibrationMs = Math.max(-150, Math.min(150, Math.round(ms)));
+    try {
+      localStorage.setItem('sml_fd_calibration_ms', String(this.calibrationMs));
+    } catch {
+      // Ignore storage restrictions
+    }
+    this.emitHud();
+  }
+
+  public getCalibrationMs(): number {
+    return this.calibrationMs;
+  }
+
+  public playCalibrationClick(): number {
+    return this.audio.playCalibrationClick();
+  }
+
+  public getAudioTime(): number {
+    return this.audio.getCurrentTime();
+  }
+
+  public setColorblindMode(enabled: boolean): void {
+    this.colorblindMode = enabled;
+    try {
+      localStorage.setItem('sml_fd_colorblind', enabled ? '1' : '0');
+    } catch {
+      // Ignore storage restrictions
+    }
+    this.emitHud();
+  }
+
+  public getColorblindMode(): boolean {
+    return this.colorblindMode;
+  }
+
   public setReducedMotion(enabled: boolean): void {
     this.reducedMotion = enabled;
     if (enabled) {
@@ -950,12 +1062,42 @@ export class FretlineGame {
     return this.pipeline.capabilities.rendererLabel;
   }
 
-  public startRun(): void {
-    this.audio.unlock();
-    this.audio.setSettings(this.settings.key, this.settings.mode, this.settings.bpm);
-    this.audio.resetProgression();
-    this.chart.reset(this.settings.dailyChallenge);
+  public async startRun(): Promise<void> {
+    if (this.audioLoading) return;
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
 
+    this.audio.unlock();
+    this.audio.stopTrack();
+    const activeBpm = this.getActiveBpm();
+    this.audio.setSettings(this.settings.key, this.settings.mode, activeBpm);
+    this.audio.resetProgression();
+
+    let useRealTrack = this.settings.song !== 'synth';
+    if (useRealTrack && !this.audio.hasSongLoaded(this.settings.song)) {
+      this.audioLoading = true;
+      this.emitHud();
+      const loaded = await this.audio.preloadSong(this.settings.song);
+      this.audioLoading = false;
+      if (this.disposed) return;
+      if (!loaded) {
+        useRealTrack = false;
+      }
+    }
+
+    if (this.settings.dailyChallenge) {
+      if (!isValidDateLabel(this.dailyLabel)) {
+        this.dailyLabel = getTodayDailyLabel();
+      }
+      this.currentSeed = getDailySeed(this.dailyLabel);
+    } else if (this.customSeed !== null) {
+      this.currentSeed = this.customSeed;
+    } else {
+      this.currentSeed = generateRandomSeed();
+    }
+
+    this.chart.reset(this.currentSeed);
     this.clearNotes();
     this.shards.clear();
     this.score = 0;
@@ -975,36 +1117,66 @@ export class FretlineGame {
     this.overdriveActive = false;
     this.overdriveTimer = 0;
     this.runTime = 0;
+    this.songTime = 0;
     this.finaleCoastTimer = 0;
-    this.beatTimer = 0;
-    this.beatIndex = 0;
+    this.nextSpawnBeat = 0;
+    this.nextAudioBeat = 0;
+    this.lastVisualBeat = -1;
     this.beatPulse = 0.8;
     this.kickPhase = 0;
     this.hitstopTimer = 0;
     this.trauma = 0;
     this.targetLane = 2;
+
+    this.usingRealTrack = useRealTrack && this.audio.startTrack(this.settings.song, 0);
+    this.runStartAudioTime = this.audio.getCurrentTime();
+    this.pausedAudioAccum = 0;
+    this.pauseStartAudioTime = 0;
     this.phase = 'playing';
 
-    this.audio.playChordStrum(false);
+    if (!this.usingRealTrack) {
+      this.audio.playChordStrum(false);
+    }
     this.spawnPulseRing(BIOME_PALETTES[this.settings.mode].haloHex, 1.3);
     this.spawnPhraseArch();
     this.emitHud();
+
+    trackEvent('level_start', {
+      level_name: `${this.settings.song}_${activeBpm}`,
+      song: this.settings.song,
+      daily: this.settings.dailyChallenge,
+      bpm: activeBpm,
+    });
   }
 
   public togglePause(): void {
     if (this.phase === 'playing') {
       this.phase = 'paused';
+      this.pauseStartAudioTime = this.audio.getCurrentTime();
+      if (this.usingRealTrack) {
+        this.audio.pauseTrack();
+      }
       this.audio.suspend();
       this.emitHud();
     } else if (this.phase === 'paused') {
       this.phase = 'playing';
       this.audio.resume();
+      const nowAudio = this.audio.getCurrentTime();
+      if (this.pauseStartAudioTime > 0 && nowAudio >= this.pauseStartAudioTime) {
+        this.pausedAudioAccum += nowAudio - this.pauseStartAudioTime;
+      }
+      this.pauseStartAudioTime = 0;
+      if (this.usingRealTrack) {
+        this.audio.resumeTrack(this.settings.song);
+      }
       this.lastFrameTime = performance.now();
       this.emitHud();
     }
   }
 
   public returnToMenu(): void {
+    this.audio.stopTrack();
+    this.usingRealTrack = false;
     this.clearNotes();
     this.shards.clear();
     this.phase = 'menu';
@@ -1040,13 +1212,15 @@ export class FretlineGame {
     }
   }
 
-  private evaluateTiming(noteZ: number): { grade: TimingGrade; drift: TimingDrift; scoreScale: number } {
-    const speed = this.getScrollSpeed();
-    const deltaMs = ((noteZ - HIT_Z) / speed) * 1000;
+  private getJudgedSongTime(): number {
+    return this.songTime + this.calibrationMs / 1000;
+  }
+
+  private evaluateTiming(deltaMs: number): { grade: TimingGrade; drift: TimingDrift; scoreScale: number } {
     const absMs = Math.abs(deltaMs);
-    const drift: TimingDrift = absMs < 18 ? '' : deltaMs < 0 ? 'EARLY' : 'LATE';
-    if (absMs <= 45) return { grade: 'PERFECT', drift, scoreScale: 1.5 };
-    if (absMs <= 95) return { grade: 'GREAT', drift, scoreScale: 1.15 };
+    const drift: TimingDrift = absMs < 20 ? '' : deltaMs < 0 ? 'EARLY' : 'LATE';
+    if (absMs <= PERFECT_MS) return { grade: 'PERFECT', drift, scoreScale: 1.5 };
+    if (absMs <= GREAT_MS) return { grade: 'GREAT', drift, scoreScale: 1.15 };
     return { grade: 'GOOD', drift, scoreScale: 0.85 };
   }
 
@@ -1086,21 +1260,23 @@ export class FretlineGame {
       }
     }
 
+    const judgedTime = this.getJudgedSongTime();
     let hitAny = false;
     for (const note of this.notes) {
       if (note.resolved) continue;
-      if (note.kind === 'chord' && note.z >= -4.8 && note.z <= 2.4) {
-        this.resolveHit(note, true, true);
+      const deltaMs = (judgedTime - note.targetTime) * 1000;
+      const inStrumWindow = deltaMs >= -STRUM_WINDOW_MS && deltaMs <= STRUM_WINDOW_MS;
+      if (note.kind === 'chord' && inStrumWindow) {
+        this.resolveHit(note, true, true, deltaMs);
         hitAny = true;
       } else if (
         note.kind === 'gem' &&
-        note.z >= -4.2 &&
-        note.z <= 2.4 &&
+        inStrumWindow &&
         Math.abs(note.lane - this.targetLane) <= (this.overdriveActive ? 2 : 1)
       ) {
-        this.resolveHit(note, false, true);
+        this.resolveHit(note, false, true, deltaMs);
         hitAny = true;
-      } else if (note.kind === 'obstacle' && this.overdriveActive && note.z >= -4.2 && note.z <= 2.2) {
+      } else if (note.kind === 'obstacle' && this.overdriveActive && inStrumWindow) {
         note.resolved = true;
         this.scene.remove(note.mesh);
         this.score += 180 * this.getMultiplier();
@@ -1141,23 +1317,25 @@ export class FretlineGame {
     return disc;
   }
 
-  private spawnNote(kind: NoteKind, lane: number, lengthBeats = 0): void {
+  private spawnNote(kind: NoteKind, lane: number, targetTime: number, lengthBeats = 0): void {
     let mesh: THREE.Object3D;
     let lengthWorld = 0;
+    const beatDur = 60 / this.getActiveBpm();
+    const lengthSec = kind === 'sustain' ? Math.max(0.45, lengthBeats * beatDur * 0.85) : 0;
+    const noteGeo = this.colorblindMode && lane >= 3 ? this.trebleBoxGeo : this.gemGeo;
 
     if (kind === 'gem') {
       const group = new THREE.Group();
-      const m = new THREE.Mesh(this.gemGeo, lane < 3 ? this.bassNoteMat : this.trebleNoteMat);
+      const m = new THREE.Mesh(noteGeo, lane < 3 ? this.bassNoteMat : this.trebleNoteMat);
       m.castShadow = true;
       group.add(m);
       group.add(this.makeContactDisc(lane < 3 ? this.bassDiscMat : this.trebleDiscMat));
       group.position.set(laneToX(lane), 0.42, SPAWN_Z);
       mesh = group;
     } else if (kind === 'sustain') {
-      const beatDur = 60 / this.settings.bpm;
-      lengthWorld = Math.max(4.5, lengthBeats * beatDur * this.getScrollSpeed() * 0.8);
+      lengthWorld = Math.max(4.5, lengthSec * this.getBaseScrollSpeed());
       const group = new THREE.Group();
-      const head = new THREE.Mesh(this.gemGeo, lane < 3 ? this.bassNoteMat : this.trebleNoteMat);
+      const head = new THREE.Mesh(noteGeo, lane < 3 ? this.bassNoteMat : this.trebleNoteMat);
       head.castShadow = true;
       group.add(head);
       const ribbon = new THREE.Mesh(
@@ -1199,6 +1377,8 @@ export class FretlineGame {
       id: this.nextNoteId++,
       kind,
       lane,
+      targetTime,
+      lengthSec,
       z: SPAWN_Z,
       lengthWorld,
       mesh,
@@ -1209,9 +1389,9 @@ export class FretlineGame {
     });
   }
 
-  private resolveHit(note: NoteEntity, isChord: boolean, activeStrum: boolean): void {
+  private resolveHit(note: NoteEntity, isChord: boolean, activeStrum: boolean, deltaMs: number): void {
     if (note.resolved) return;
-    const timing = this.evaluateTiming(note.z);
+    const timing = this.evaluateTiming(deltaMs);
     if (isChord && activeStrum) {
       this.recordTiming('ACTIVE!', timing.drift);
     } else {
@@ -1294,14 +1474,17 @@ export class FretlineGame {
     this.overdriveActive = false;
     this.hitstopTimer = 0;
     this.finaleCoastTimer = 0;
+    this.audio.stopTrack();
+    this.usingRealTrack = false;
     this.audio.playChordStrum(false);
 
     const total = this.hits + this.misses;
     const accuracy = total > 0 ? Math.round((this.hits / total) * 100) : 100;
     const perfectRatio = total > 0 ? this.perfectCount / total : 1;
     const grade = computeGrade(accuracy, this.score, perfectRatio);
+    const activeBpm = this.getActiveBpm();
 
-    const key = pbKey(this.settings.mode, this.settings.bpm, this.settings.dailyChallenge);
+    const key = pbKey(this.settings.song, this.settings.mode, activeBpm, this.settings.dailyChallenge);
     let prevBest = 0;
     try {
       prevBest = Number(localStorage.getItem(key) || '0') || 0;
@@ -1330,14 +1513,32 @@ export class FretlineGame {
       greatCount: this.greatCount,
       goodCount: this.goodCount,
       grade,
+      song: this.settings.song,
       key: this.settings.key,
       mode: this.settings.mode,
-      bpm: this.settings.bpm,
+      bpm: activeBpm,
       dailyChallenge: this.settings.dailyChallenge,
       dailyLabel: this.dailyLabel,
-      targetScore: this.targetScore,
+      seed: this.currentSeed,
       personalBest,
       isNewBest,
+    });
+
+    trackEvent('level_end', {
+      level_name: `${this.settings.song}_${activeBpm}`,
+      song: this.settings.song,
+      success: true,
+      daily: this.settings.dailyChallenge,
+      grade,
+      accuracy_bucket: accuracyBucket(accuracy),
+      duration_s: APP_CONFIG.runDurationSeconds,
+    });
+    trackEvent('post_score', {
+      score: this.score,
+      level: activeBpm,
+      song: this.settings.song,
+      grade,
+      new_best: isNewBest,
     });
   }
 
@@ -1353,18 +1554,36 @@ export class FretlineGame {
   }
 
   private syncSharedMaterialColors(targetPal: typeof BIOME_PALETTES.Major): void {
-    this.bassNoteMat.color.copy(this.curBass);
-    this.bassNoteMat.emissive.copy(this.curBass);
-    this.trebleNoteMat.color.copy(this.curTreble);
-    this.trebleNoteMat.emissive.copy(this.curTreble);
-    this.sustainBassMat.color.copy(this.curBass);
-    this.sustainTrebleMat.color.copy(this.curTreble);
-    this.chordBarMat.color.copy(this.curHalo);
-    this.chordBarMat.emissive.copy(this.curBass);
-    this.chordCurtainMat.color.copy(this.curHalo);
+    if (this.colorblindMode) {
+      this.bassNoteMat.color.setHex(CB_BASS_HEX);
+      this.bassNoteMat.emissive.setHex(CB_BASS_HEX);
+      this.trebleNoteMat.color.setHex(CB_TREBLE_HEX);
+      this.trebleNoteMat.emissive.setHex(CB_TREBLE_HEX);
+      this.sustainBassMat.color.setHex(CB_BASS_HEX);
+      this.sustainTrebleMat.color.setHex(CB_TREBLE_HEX);
+      this.chordBarMat.color.setHex(CB_CHORD_HEX);
+      this.chordBarMat.emissive.setHex(CB_CHORD_HEX);
+      this.chordCurtainMat.color.setHex(CB_CHORD_HEX);
+      this.obstacleMat.emissive.setHex(CB_OBSTACLE_HEX);
+      this.obstacleWireMat.color.setHex(0xffffff);
+      this.bassDiscMat.color.setHex(CB_BASS_HEX);
+      this.trebleDiscMat.color.setHex(CB_TREBLE_HEX);
+    } else {
+      this.bassNoteMat.color.copy(this.curBass);
+      this.bassNoteMat.emissive.copy(this.curBass);
+      this.trebleNoteMat.color.copy(this.curTreble);
+      this.trebleNoteMat.emissive.copy(this.curTreble);
+      this.sustainBassMat.color.copy(this.curBass);
+      this.sustainTrebleMat.color.copy(this.curTreble);
+      this.chordBarMat.color.copy(this.curHalo);
+      this.chordBarMat.emissive.copy(this.curBass);
+      this.chordCurtainMat.color.copy(this.curHalo);
+      this.obstacleMat.emissive.setHex(0xff295d);
+      this.obstacleWireMat.color.setHex(0xff5c8a);
+      this.bassDiscMat.color.copy(this.curBass);
+      this.trebleDiscMat.color.copy(this.curTreble);
+    }
     this.archMat.color.copy(this.curHalo);
-    this.bassDiscMat.color.copy(this.curBass);
-    this.trebleDiscMat.color.copy(this.curTreble);
     this.sceneryLod.setBiomeColors(targetPal.haloHex);
     this.shadowRig.setColor(targetPal.sunCore.getHex());
   }
@@ -1569,7 +1788,20 @@ export class FretlineGame {
     }
 
     if (this.phase === 'playing') {
-      this.runTime += dt;
+      // Master clock driven by AudioContext.currentTime — hit-stop NEVER drifts song time
+      const audioNow = this.audio.getCurrentTime();
+      if (this.usingRealTrack) {
+        this.songTime = this.audio.getTrackTime();
+      } else if (audioNow > 0) {
+        const nextSongTime = Math.max(0, audioNow - this.runStartAudioTime - this.pausedAudioAccum);
+        this.songTime = Math.max(this.songTime, nextSongTime);
+      } else {
+        this.songTime += rawDt;
+      }
+
+      this.runTime = this.songTime;
+      const judgedTime = this.getJudgedSongTime();
+
       if (this.runTime >= APP_CONFIG.runDurationSeconds && this.finaleCoastTimer <= 0) {
         this.finaleCoastTimer = FINALE_COAST_SECONDS;
         this.showBanner('FINALE FINISH');
@@ -1588,7 +1820,7 @@ export class FretlineGame {
         }
 
         if (this.overdriveActive) {
-          this.overdriveTimer -= dt;
+          this.overdriveTimer -= rawDt;
           this.overdriveCharge = Math.max(0, this.overdriveTimer / 8.0);
           if (this.overdriveTimer <= 0) {
             this.overdriveActive = false;
@@ -1596,26 +1828,59 @@ export class FretlineGame {
           }
         }
 
-        const beatDuration = 60 / this.settings.bpm;
-        this.beatTimer += dt;
-        if (this.beatTimer >= beatDuration) {
-          this.beatTimer -= beatDuration;
+        const activeBpm = this.getActiveBpm();
+        const beatDuration = 60 / activeBpm;
+        const track = SONG_TRACKS[this.settings.song];
+        const firstOffset = track.firstBeatOffset;
+
+        // 1) Lookahead AudioContext beat scheduler for Synth Jam (~120ms ahead)
+        if (!this.usingRealTrack && audioNow > 0) {
+          const lookaheadSec = 0.12;
+          while (true) {
+            const beatSongTime = firstOffset + this.nextAudioBeat * beatDuration;
+            if (beatSongTime > this.songTime + lookaheadSec) break;
+            if (beatSongTime >= APP_CONFIG.runDurationSeconds) break;
+            const whenCtx = this.runStartAudioTime + this.pausedAudioAccum + beatSongTime;
+            this.audio.triggerBeatAt(
+              whenCtx,
+              this.nextAudioBeat,
+              this.overdriveActive,
+              getSongSection(beatSongTime)
+            );
+            this.nextAudioBeat++;
+          }
+        }
+
+        // 2) Visual beat pulse locked to judgedSongTime
+        const currentBeatFloor = Math.floor((judgedTime - firstOffset) / beatDuration);
+        if (currentBeatFloor > this.lastVisualBeat && currentBeatFloor >= 0) {
+          this.lastVisualBeat = currentBeatFloor;
           this.beatPulse = 1.0;
           this.kickPhase = 0;
-          this.audio.triggerBeat(this.beatIndex, this.overdriveActive, this.section);
-          if (this.runTime < APP_CONFIG.runDurationSeconds - 2.6) {
-            const events = this.chart.nextBeatEvents(this.beatIndex, this.section);
+        }
+
+        // 3) Spawn notes ahead so every note lands on HIT_Z at its exact beat targetTime
+        const travelTime = Math.abs(SPAWN_Z - HIT_Z) / this.getBaseScrollSpeed();
+        while (true) {
+          const beatSongTime = firstOffset + this.nextSpawnBeat * beatDuration;
+          if (beatSongTime > judgedTime + travelTime + 0.35) break;
+          if (beatSongTime >= APP_CONFIG.runDurationSeconds - 1.5) break;
+          if (beatSongTime >= 1.2) {
+            const beatSection = getSongSection(beatSongTime);
+            const events = this.chart.nextBeatEvents(this.nextSpawnBeat, beatSection);
             for (const ev of events) {
-              this.spawnNote(ev.kind, ev.lane, ev.lengthBeats ?? 0);
+              this.spawnNote(ev.kind, ev.lane, beatSongTime, ev.lengthBeats ?? 0);
             }
           }
-          this.beatIndex++;
+          this.nextSpawnBeat++;
         }
       }
 
       for (let i = this.notes.length - 1; i >= 0; i--) {
         const note = this.notes[i];
-        note.z += speed * dt;
+        const dtToHit = note.targetTime - judgedTime;
+        const deltaMs = -dtToHit * 1000;
+        note.z = HIT_Z - dtToHit * speed;
         note.mesh.position.z = note.z;
 
         if (note.kind === 'gem') {
@@ -1627,11 +1892,11 @@ export class FretlineGame {
         }
 
         if (note.kind === 'sustain' && !note.resolved) {
-          const headPassed = note.z >= -1.1;
-          const tailPassed = note.z - note.lengthWorld > 1.2;
+          const headReached = deltaMs >= PASSIVE_EARLY_MS;
+          const tailPassed = judgedTime > note.targetTime + note.lengthSec + 0.12;
           const onLane = Math.abs(this.currentX - note.mesh.position.x) < LANE_WIDTH * 0.68;
 
-          if (headPassed && !tailPassed) {
+          if (headReached && !tailPassed) {
             if (onLane) {
               if (!note.holding) {
                 note.holding = true;
@@ -1644,7 +1909,7 @@ export class FretlineGame {
                 this.audio.playGuitarPluck(note.lane, this.combo, this.overdriveActive);
               }
               this.stringEnergy[note.lane] = Math.max(this.stringEnergy[note.lane], 0.85);
-              note.holdTickAccum += dt;
+              note.holdTickAccum += rawDt;
               if (note.holdTickAccum >= 0.14) {
                 note.holdTickAccum = 0;
                 this.score += 35 * this.getMultiplier();
@@ -1664,16 +1929,16 @@ export class FretlineGame {
           continue;
         }
 
-        // Aligned hit window [-1.25, 2.2] & miss threshold (> 2.2) — zero dead timing zone
+        // Fixed-ms hit evaluation (independent of scroll speed, BPM, or Overdrive)
         if (!note.resolved) {
-          const nearHitZ = note.z >= -1.25 && note.z <= 2.2;
-          if (nearHitZ) {
+          const inPassiveWindow = deltaMs >= PASSIVE_EARLY_MS && deltaMs <= PASSIVE_LATE_MS;
+          if (inPassiveWindow) {
             if (note.kind === 'gem') {
               if (Math.abs(this.currentX - note.mesh.position.x) < LANE_WIDTH * 0.62) {
-                this.resolveHit(note, false, false);
+                this.resolveHit(note, false, false, deltaMs);
               }
             } else if (note.kind === 'chord') {
-              this.resolveHit(note, true, false);
+              this.resolveHit(note, true, false, deltaMs);
             } else if (note.kind === 'obstacle') {
               if (Math.abs(this.currentX - note.mesh.position.x) < LANE_WIDTH * 0.56) {
                 if (this.overdriveActive) {
@@ -1688,12 +1953,11 @@ export class FretlineGame {
                 }
               }
             }
-          } else if (note.z > 2.2) {
+          } else if (deltaMs > MISS_AFTER_MS) {
             if (note.kind === 'obstacle') {
               note.resolved = true;
               this.scene.remove(note.mesh);
               this.dodges++;
-              // Close-call dodge bonus when passing in adjacent lane
               if (Math.abs(note.lane - this.targetLane) === 1) {
                 this.score += 60 * this.getMultiplier();
                 this.recordTiming('CLOSE!', '');
@@ -1816,13 +2080,18 @@ export class FretlineGame {
       progress: Math.min(1, this.runTime / APP_CONFIG.runDurationSeconds),
       muted: this.audio.isMuted(),
       activeLane: this.targetLane,
+      activeBpm: this.getActiveBpm(),
       beatPulse: this.beatPulse,
       grade: computeGrade(accuracy, this.score, perfectRatio),
       lastTiming: this.lastTiming,
       banner: this.banner,
       dailyLabel: this.dailyLabel,
+      seed: this.currentSeed,
       targetScore: this.targetScore,
       contextLost: this.contextLost,
+      audioLoading: this.audioLoading,
+      calibrationMs: this.calibrationMs,
+      colorblindMode: this.colorblindMode,
       settings: this.settings,
     });
   }
@@ -1887,11 +2156,14 @@ export class FretlineGame {
       e.preventDefault();
       this.moveLane(1);
     } else if (e.code === 'Space') {
-      e.preventDefault();
-      if (this.phase === 'menu' || this.phase === 'gameover') {
-        this.startRun();
-      } else if (this.phase === 'playing') {
+      const tag = document.activeElement?.tagName;
+      const isInteractive = tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'A' || tag === 'SUMMARY';
+      if (this.phase === 'playing') {
+        e.preventDefault();
         this.triggerStrum();
+      } else if (!isInteractive && (this.phase === 'menu' || this.phase === 'gameover')) {
+        e.preventDefault();
+        void this.startRun();
       }
     } else if (e.code === 'KeyP' || e.code === 'Escape') {
       if (this.phase === 'playing' || this.phase === 'paused') {
@@ -1941,10 +2213,10 @@ export class FretlineGame {
   private handleVisibilityChange = (): void => {
     if (document.hidden) {
       this.pointerDown = false;
-      this.audio.suspend();
       if (this.phase === 'playing') {
-        this.phase = 'paused';
-        this.emitHud();
+        this.togglePause();
+      } else {
+        this.audio.suspend();
       }
     } else if (this.phase === 'playing') {
       this.audio.resume();
@@ -1979,7 +2251,9 @@ export class FretlineGame {
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
 
     this.clearNotes();
+    this.audio.stopTrack();
     this.gemGeo.dispose();
+    this.trebleBoxGeo.dispose();
     this.sustainUnitGeo.dispose();
     this.chordGeo.dispose();
     this.chordBeamGeo.dispose();

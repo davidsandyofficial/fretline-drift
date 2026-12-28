@@ -8,6 +8,19 @@ export interface ChartEvent {
   lengthBeats?: number;
 }
 
+/**
+ * Unsigned 32-bit FNV-1a string hash.
+ * Avoids JS floating-point precision loss above Number.MAX_SAFE_INTEGER.
+ */
+export function hashStringToUint32(str: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0) || 1;
+}
+
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -19,17 +32,32 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-export function getTodayDailyLabel(): string {
-  const d = new Date();
-  const y = d.getUTCFullYear();
-  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(d.getUTCDate()).padStart(2, '0');
+/**
+ * Returns the player's local calendar date in YYYY-MM-DD format.
+ */
+export function getTodayDailyLabel(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
 }
 
-export function getDailySeed(): number {
-  const label = getTodayDailyLabel().replace(/-/g, '');
-  return Number(label) * 2654435761;
+export function isValidDateLabel(label: string | null | undefined): label is string {
+  return Boolean(label && /^\d{4}-\d{2}-\d{2}$/.test(label));
+}
+
+export function getDailySeed(dateLabel?: string): number {
+  const label = isValidDateLabel(dateLabel) ? dateLabel : getTodayDailyLabel();
+  return hashStringToUint32(`fretline-drift-daily-${label}`);
+}
+
+export function generateRandomSeed(): number {
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const buf = new Uint32Array(1);
+    crypto.getRandomValues(buf);
+    return (buf[0] >>> 0) || 1;
+  }
+  return ((Math.floor(Math.random() * 0xffffffff) >>> 0) || 1);
 }
 
 export function getSongSection(runTime: number): SongSection {
@@ -43,24 +71,25 @@ export function getSongSection(runTime: number): SongSection {
 /**
  * Generates varied musical beat events ramping across INTRO -> VERSE -> CHORUS -> BRIDGE -> FINALE.
  * Guarantees obstacles never spawn on the same lane as a sustain/hold phrase.
+ * Every run is driven by a deterministic 32-bit unsigned seed so Challenge Share links match exactly.
  */
 export class ChartGenerator {
   private rand: () => number;
   private arpStep = 0;
 
-  constructor(dailyChallenge: boolean) {
-    this.rand = dailyChallenge ? mulberry32(getDailySeed()) : Math.random;
+  constructor(seed: number = generateRandomSeed()) {
+    this.rand = mulberry32(seed >>> 0);
     this.arpStep = 0;
   }
 
-  public reset(dailyChallenge: boolean): void {
-    this.rand = dailyChallenge ? mulberry32(getDailySeed()) : Math.random;
+  public reset(seed: number): void {
+    this.rand = mulberry32((seed >>> 0) || 1);
     this.arpStep = 0;
   }
 
   public nextBeatEvents(beatIdx: number, section: SongSection): ChartEvent[] {
-    const barBeat = beatIdx % 4;
     const events: ChartEvent[] = [];
+    const barBeat = beatIdx % 4;
     const arpeggios = [
       [0, 2, 4, 5],
       [5, 4, 2, 0],
