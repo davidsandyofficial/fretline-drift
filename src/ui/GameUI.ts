@@ -671,7 +671,48 @@ export class GameUI {
         </div>
       </div>
 
+      <style id="ds-attribution-mobile">
+        @media (max-width: 560px) {
+          .sml-game-footer {
+            left: 10px;
+            right: 10px;
+            bottom: max(6px, env(safe-area-inset-bottom));
+            z-index: 31;
+            justify-content: center;
+            flex-wrap: wrap;
+            gap: 4px 8px;
+            padding: 5px 10px;
+            border-radius: 8px;
+            background: #14141f;
+            color: #ffffff;
+            opacity: 1;
+          }
+          .sml-game-footer .sml-game-footer-link {
+            color: #ffffff;
+            font-weight: 600;
+            text-decoration: underline;
+            text-underline-offset: 2px;
+          }
+          .sml-game-footer .sml-game-footer-sep {
+            color: #ffffff;
+            opacity: 1;
+          }
+        }
+        @media (max-width: 360px) {
+          .sml-game-footer {
+            left: 4px;
+            right: 4px;
+            gap: 3px 5px;
+            padding: 5px 4px;
+            font-size: 11px;
+          }
+        }
+      </style>
       <div class="sml-game-footer">
+        <a class="sml-game-footer-link" href="https://sandymusiclab.com/fretline-drift/" target="_blank" rel="noopener" id="ds-attribution">
+          Fretline Drift
+        </a>
+        <span class="sml-game-footer-sep">·</span>
         <a class="sml-game-footer-link" href="${APP_CONFIG.brandUrl}" target="_blank" rel="noopener noreferrer" data-cta="brand-footer">
           ${this.isEmbed ? `Powered by ${APP_CONFIG.brandName}` : APP_CONFIG.brandName}
         </a>
