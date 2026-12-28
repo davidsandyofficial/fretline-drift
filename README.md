@@ -86,6 +86,14 @@ Use the one-click **Embed** button in the standalone top bar, or paste this snip
 ></iframe>
 ```
 
+## Attribution & Embedding
+
+If you host, fork, or embed this game, please keep the visible attribution link to the original live page on my site. When you embed it in an iframe, add this credit below the iframe:
+
+```html
+<p><a href="https://sandymusiclab.com/fretline-drift/">Fretline Drift</a> by David Sandy, originally published on <a href="https://sandymusiclab.com/">sandymusiclab.com</a>.</p>
+```
+
 ## License
 
 MIT — Free and open source. Created for [Sandy Music Lab](https://sandymusiclab.com).
