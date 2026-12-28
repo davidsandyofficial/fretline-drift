@@ -239,7 +239,7 @@ export class FretlineGame {
     quality: 'balanced',
     dailyChallenge: false,
     laneMode: '4lane',
-    controlMode: 'tap',
+    controlMode: 'slide',
   };
   private dailyLabel = getTodayDailyLabel();
   private customSeed: number | null = null;
@@ -373,8 +373,8 @@ export class FretlineGame {
       if (savedLane === '4lane' || savedLane === '6string') {
         this.settings.laneMode = savedLane;
       }
-      const savedCtrl = localStorage.getItem('sml_fd_control_mode');
-      if (savedCtrl === 'tap' || savedCtrl === 'classic') {
+      const savedCtrl = localStorage.getItem('sml_fd_control_mode_v2');
+      if (savedCtrl === 'slide' || savedCtrl === 'tap' || savedCtrl === 'classic') {
         this.settings.controlMode = savedCtrl;
       }
     } catch {
@@ -1068,7 +1068,7 @@ export class FretlineGame {
     if (this.settings.controlMode === controlMode) return;
     this.settings = { ...this.settings, controlMode };
     try {
-      localStorage.setItem('sml_fd_control_mode', controlMode);
+      localStorage.setItem('sml_fd_control_mode_v2', controlMode);
     } catch {
       // Ignore storage restrictions
     }
@@ -1408,7 +1408,7 @@ export class FretlineGame {
   }
 
   /**
-   * Guitar Hero active tap-on-the-beat lane press (keyboard or touch tap zone).
+   * Active tap-on-the-beat lane press (keyboard or touch tap zone).
    */
   public pressLane(lane: number): void {
     const count = this.getLaneCount();
@@ -1419,7 +1419,7 @@ export class FretlineGame {
     this.pickScalePulse = Math.max(this.pickScalePulse, 0.24);
 
     if (this.phase !== 'playing' || this.finaleCoastTimer > 0) return;
-    if (this.settings.controlMode === 'classic') return; // Classic mode uses Space to strum
+    if (this.settings.controlMode !== 'tap') return; // Slide glides directly; Classic uses Space to strum
 
     this.audio.unlock();
     const judgedTime = this.getJudgedSongTime();
@@ -1505,8 +1505,8 @@ export class FretlineGame {
   public triggerStrum(): void {
     if (this.phase !== 'playing' || this.finaleCoastTimer > 0) return;
 
-    // In default Tap mode, Spacebar / the action button is 100% dedicated to OVERDRIVE!
-    if (this.settings.controlMode === 'tap') {
+    // In Slide (default) and Tap modes, Spacebar / the action button is 100% dedicated to OVERDRIVE!
+    if (this.settings.controlMode === 'slide' || this.settings.controlMode === 'tap') {
       this.activateOverdrive();
       return;
     }
@@ -1750,7 +1750,7 @@ export class FretlineGame {
       this.shards.spawnBurst(note.mesh.position, col, timing.grade === 'PERFECT' ? 12 : 8, timing.grade === 'PERFECT' ? 1.15 : 0.95);
       this.flashImpact(note.mesh.position.x, col, timing.grade === 'PERFECT' ? 5.8 : 4.2);
       this.addTrauma(timing.grade === 'PERFECT' ? 0.14 : 0.09);
-      if (timing.grade === 'PERFECT') this.vibrate(10);
+      if (this.settings.controlMode === 'slide' || timing.grade === 'PERFECT') this.vibrate(10);
     }
   }
 
@@ -2252,17 +2252,61 @@ export class FretlineGame {
             anyApproachingHold = true;
           }
           const tailEnd = note.targetTime + note.lengthSec;
+          const slideAligned =
+            this.targetLane === note.lane ||
+            (this.overdriveActive && Math.abs(note.lane - this.targetLane) <= 1);
+
+          // Slide mode: automatically lock onto the hold rail when aligned at the hit bar
+          if (
+            this.settings.controlMode === 'slide' &&
+            !note.holding &&
+            deltaMs >= -24 &&
+            deltaMs <= 120 &&
+            slideAligned
+          ) {
+            note.holding = true;
+            this.activeHoldLane = note.lane;
+            const timing = this.evaluateTiming(deltaMs);
+            this.recordTiming(timing.grade, timing.drift);
+            this.recordSegment(timing.grade === 'PERFECT' ? 'perfect' : 'good');
+            const prevCombo = this.combo;
+            this.hits++;
+            this.combo++;
+            if (this.combo > this.maxCombo) this.maxCombo = this.combo;
+            this.checkComboMilestone(prevCombo);
+            this.score += Math.round(110 * timing.scoreScale * this.getMultiplier());
+            if (!this.overdriveActive) {
+              this.overdriveCharge = Math.min(1, this.overdriveCharge + 0.055);
+            }
+            if (this.usingRealTrack) {
+              this.audio.accentTrackHit(note.lane, timing.grade === 'PERFECT', this.overdriveActive);
+            } else {
+              this.audio.playGuitarPluck(note.lane, this.combo, this.overdriveActive);
+            }
+            this.stringEnergy[note.lane] = 1.0;
+            const col = note.lane < this.getLaneCount() / 2 ? this.curBass.getHex() : this.curTreble.getHex();
+            this.shards.spawnBurst(note.mesh.position, col, 9, 1.05);
+            this.flashImpact(note.mesh.position.x, col, 5.0);
+            this.pickScalePulse = Math.max(this.pickScalePulse, 0.2);
+            this.vibrate(10);
+          }
+
           const isHeldNow =
-            this.settings.controlMode === 'tap'
-              ? this.lanesDown[note.lane]
-              : this.spaceHeld && this.targetLane === note.lane;
+            this.settings.controlMode === 'slide'
+              ? slideAligned
+              : this.settings.controlMode === 'tap'
+                ? this.lanesDown[note.lane]
+                : this.spaceHeld && this.targetLane === note.lane;
 
           if (note.holding) {
             if (!isHeldNow) {
-              // Player released early — end hold cleanly without breaking combo
+              // Player slid off / released early — end hold cleanly (with audible muffle in Slide mode)
               note.holding = false;
               note.resolved = true;
               this.scene.remove(note.mesh);
+              if (this.settings.controlMode === 'slide') {
+                this.audio.duckTrackMiss();
+              }
             } else if (judgedTime >= tailEnd - 0.06) {
               // Held all the way to completion — crisp burst + bonus!
               note.holding = false;
@@ -2278,7 +2322,11 @@ export class FretlineGame {
               this.spawnPulseRing(col, 1.65);
               this.flashImpact(this.tmpVec.x, col, 6.0);
               this.showBanner('HOLD COMPLETE!');
-              this.audio.playSustainShimmer(note.lane);
+              if (this.usingRealTrack) {
+                this.audio.accentHoldTick(note.lane);
+              } else {
+                this.audio.playSustainShimmer(note.lane);
+              }
             } else {
               // Active Hold Rail: continuous spark beam + ticking +15 bonus points
               anyActiveHoldLane = note.lane;
@@ -2292,7 +2340,11 @@ export class FretlineGame {
                 this.tmpVec.set(laneToX(note.lane, this.getLaneCount()), 0.35, HIT_Z);
                 this.shards.spawnBurst(this.tmpVec, col, 3, 0.72);
                 this.flashImpact(this.tmpVec.x, col, 3.2);
-                if (!this.usingRealTrack) this.audio.playSustainShimmer(note.lane);
+                if (this.usingRealTrack) {
+                  this.audio.accentHoldTick(note.lane);
+                } else {
+                  this.audio.playSustainShimmer(note.lane);
+                }
               }
             }
           } else if (deltaMs > MISS_AFTER_MS) {
@@ -2302,7 +2354,26 @@ export class FretlineGame {
           continue;
         }
 
-        // Active Tap-on-the-Beat miss evaluation (notes must be actively tapped/strummed, never auto-collected)
+        // Slide mode: catch gems & chord gates cleanly at the hit bar when aligned on the lane
+        if (this.settings.controlMode === 'slide' && !note.resolved) {
+          if (note.kind === 'obstacle') {
+            if (deltaMs >= -35 && deltaMs <= 65 && note.lane === this.targetLane) {
+              this.resolveMiss(note, true);
+              continue;
+            }
+          } else if (deltaMs >= -24 && deltaMs <= 120) {
+            const laneMatch =
+              note.kind === 'chord' ||
+              note.lane === this.targetLane ||
+              (this.overdriveActive && Math.abs(note.lane - this.targetLane) <= 1);
+            if (laneMatch) {
+              this.resolveHit(note, note.kind === 'chord', false, deltaMs);
+              continue;
+            }
+          }
+        }
+
+        // Miss evaluation when a note passes beyond the fixed-ms hit window
         if (!note.resolved && deltaMs > MISS_AFTER_MS) {
           if (note.kind === 'obstacle') {
             note.resolved = true;
@@ -2549,7 +2620,7 @@ export class FretlineGame {
       return;
     }
 
-    if (this.settings.controlMode === 'classic') {
+    if (this.settings.controlMode === 'slide' || this.settings.controlMode === 'classic') {
       if (e.code === 'ArrowLeft' || e.code === 'KeyA') {
         e.preventDefault();
         this.moveLane(-1);
@@ -2603,9 +2674,14 @@ export class FretlineGame {
     }
   };
 
+  public slideToNormalized(norm01: number): void {
+    const clamped = THREE.MathUtils.clamp(norm01, 0, 0.999);
+    this.setLane(Math.floor(clamped * this.getLaneCount()));
+  }
+
   private handlePointerMove = (e: PointerEvent): void => {
     if (!this.pointerDown || this.phase !== 'playing') return;
-    if (this.settings.controlMode === 'classic') {
+    if (this.settings.controlMode === 'slide' || this.settings.controlMode === 'classic') {
       this.setLane(this.pointerToLane(e.clientX));
     }
   };

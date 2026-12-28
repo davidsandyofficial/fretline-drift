@@ -1046,7 +1046,7 @@
 }
 
 
-/* ===== v1.3.0 Guitar Hero Tap Zones, HOLD Badge, 3-Line Legend, Share Card & Daily Streak ===== */
+/* ===== v1.3.1 Slide Rail, Tap Zones, HOLD Badge, 3-Line Legend, Share Card & Daily Streak ===== */
 .sml-game-overdrive-bar-row {
   display: flex;
   align-items: center;
@@ -1255,4 +1255,95 @@
     font-size: 12px;
     padding: 9px 10px;
   }
+}
+
+
+/* ===== v1.3.1 Slide Rail (Default Control Mode) ===== */
+.sml-game-slide-rail {
+  position: relative;
+  width: 100%;
+  max-width: 560px;
+  height: 54px;
+  border-radius: 14px;
+  border: 1.5px solid rgba(255, 224, 153, 0.34);
+  background: linear-gradient(180deg, rgba(16, 22, 42, 0.86), rgba(9, 13, 26, 0.94));
+  overflow: hidden;
+  pointer-events: auto;
+  cursor: ew-resize;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.38);
+}
+
+.sml-game-slide-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 0;
+  width: 25%;
+  border-radius: 11px;
+  background: linear-gradient(180deg, rgba(56, 217, 192, 0.36), rgba(244, 162, 97, 0.28));
+  border: 1.5px solid #38d9c0;
+  box-shadow: 0 0 18px rgba(56, 217, 192, 0.45);
+  transition: transform 0.06s cubic-bezier(0.2, 0.8, 0.2, 1), border-color 0.12s ease, box-shadow 0.12s ease;
+  pointer-events: none;
+}
+
+.sml-game-slide-thumb[data-holding="true"] {
+  background: linear-gradient(180deg, rgba(255, 224, 153, 0.48), rgba(56, 217, 192, 0.42));
+  border-color: #ffe099;
+  box-shadow: 0 0 24px rgba(255, 224, 153, 0.68);
+}
+
+.sml-game-slide-lanes {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  height: 100%;
+  pointer-events: none;
+}
+
+.sml-game-slide-rail[data-lanes="6"] .sml-game-slide-lanes {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+
+.sml-game-slide-lane {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  color: rgba(226, 232, 240, 0.72);
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  padding-bottom: 10px;
+}
+
+.sml-game-slide-lane:last-child {
+  border-right: none;
+}
+
+.sml-game-slide-lane[data-active="true"] {
+  color: #ffffff;
+  text-shadow: 0 0 10px rgba(56, 217, 192, 0.7);
+}
+
+.sml-game-slide-lane[data-holding="true"] {
+  color: #ffe099;
+}
+
+.sml-game-slide-hint {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 4px;
+  z-index: 2;
+  text-align: center;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: rgba(226, 232, 240, 0.68);
+  pointer-events: none;
 }

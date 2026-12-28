@@ -12,7 +12,7 @@ export interface ChartEvent {
 const chartCache = new Map<SongId, SongChartData>();
 
 /**
- * Load and cache a pre-analyzed Guitar Hero note chart JSON for one of David's real songs.
+ * Load and cache a pre-analyzed song-synced note chart JSON for one of David's real songs.
  */
 export async function loadSongChart(songId: SongId): Promise<SongChartData | null> {
   const track = SONG_TRACKS[songId];

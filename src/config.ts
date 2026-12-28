@@ -1,7 +1,7 @@
 import type { SongId, SongTrack } from './types';
 
 export const APP_CONFIG = {
-  version: '1.3.0',
+  version: '1.3.1',
   title: 'Fretline Drift',
   brandName: 'Sandy Music Lab',
   brandUrl: 'https://sandymusiclab.com',
@@ -30,7 +30,7 @@ export const SONG_TRACKS: Record<SongId, SongTrack> = {
     spotifyUrl: 'https://open.spotify.com/track/75ThIEuNKcLA3TF0YJ8Bz9',
     bpm: 126,
     firstBeatOffset: 0.11,
-    defaultKey: 'E',
+    defaultKey: 'C',
     defaultMode: 'Minor',
     durationSec: 238.6,
   },
@@ -56,7 +56,7 @@ export const SONG_TRACKS: Record<SongId, SongTrack> = {
     spotifyUrl: 'https://open.spotify.com/track/4daQnnYLtyO9ID2BMZQJW7',
     bpm: 75,
     firstBeatOffset: 0.12,
-    defaultKey: 'G',
+    defaultKey: 'D',
     defaultMode: 'Major',
     durationSec: 284.92,
   },

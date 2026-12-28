@@ -22,6 +22,16 @@ const PROGRESSIONS: Record<MusicalMode, number[]> = {
   Dorian: [0, 3, 6, 3], // i - IV - VII - IV
 };
 
+
+const SONG_KEY_PROFILES: Record<Exclude<SongId, 'synth'>, { rootMidi: number; intervals: number[] }> = {
+  // Floor: C Minor (detected via chroma correlation r=0.756) — C minor pentatonic
+  floor: { rootMidi: 48, intervals: [0, 3, 5, 7, 10, 12] },
+  // Threadbare: Ab Major (detected via chroma correlation r=0.798) — Ab major pentatonic
+  threadbare: { rootMidi: 56, intervals: [0, 2, 4, 7, 9, 12] },
+  // You Are My Refuge: D Major (detected via chroma correlation r=0.907) — D major pentatonic
+  refuge: { rootMidi: 50, intervals: [0, 2, 4, 7, 9, 12] },
+};
+
 function midiToFreq(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
 }
@@ -56,7 +66,9 @@ export class AudioEngine {
   private songBuffers = new Map<SongId, AudioBuffer>();
   private songLoading = new Map<SongId, Promise<AudioBuffer | null>>();
   private trackSource: AudioBufferSourceNode | null = null;
+  private trackFilter: BiquadFilterNode | null = null;
   private trackGain: GainNode | null = null;
+  private activeSongId: SongId = 'floor';
   private trackOffset = 0;
   private trackStartCtxTime = 0;
   private trackPlaying = false;
@@ -79,8 +91,15 @@ export class AudioEngine {
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = this.muted ? 0 : 0.72;
 
+      this.trackFilter = this.ctx.createBiquadFilter();
+      this.trackFilter.type = 'lowpass';
+      this.trackFilter.frequency.value = 20000;
+      this.trackFilter.Q.value = 0.7;
+
       this.trackGain = this.ctx.createGain();
-      this.trackGain.gain.value = 0.84;
+      this.trackGain.gain.value = 1.0;
+
+      this.trackFilter.connect(this.trackGain);
       this.trackGain.connect(this.masterGain);
 
       // Gentle 32Hz high-pass to keep sub rumble clean on phones & monitors
@@ -231,16 +250,21 @@ export class AudioEngine {
 
   public startTrack(songId: SongId, offsetSec = 0): boolean {
     this.stopTrack();
-    if (songId === 'synth' || !this.ctx || !this.trackGain) return false;
+    if (songId === 'synth' || !this.ctx || !this.trackGain || !this.trackFilter) return false;
     const buf = this.songBuffers.get(songId);
     if (!buf) return false;
 
+    this.activeSongId = songId;
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
-    src.connect(this.trackGain);
+    src.connect(this.trackFilter);
 
     const safeOffset = Math.max(0, Math.min(buf.duration - 0.1, offsetSec));
     const startAt = this.ctx.currentTime;
+    this.trackFilter.frequency.cancelScheduledValues(startAt);
+    this.trackFilter.frequency.setValueAtTime(20000, startAt);
+    this.trackGain.gain.cancelScheduledValues(startAt);
+    this.trackGain.gain.setValueAtTime(1.0, startAt);
     src.start(startAt, safeOffset);
 
     this.trackSource = src;
@@ -458,32 +482,127 @@ export class AudioEngine {
   }
 
   /**
-   * Guitar Hero-style hit accent for real songs:
-   * brief musical volume pop on the backing track + crisp subtle guitar harmonic pluck.
+   * Interactive song-synced hit accent for real songs:
+   * snaps the track mix to 100% crisp full-bandwidth clarity (20 kHz, 1.0x gain)
+   * and layers a song-key-matched pentatonic guitar pluck + harmonic accent.
    */
   public accentTrackHit(lane: number, isPerfect: boolean, overdrive: boolean): void {
     if (!this.ctx || !this.masterGain || this.muted) return;
     const now = this.ctx.currentTime;
+
+    if (this.trackFilter && this.trackPlaying) {
+      this.trackFilter.frequency.cancelScheduledValues(now);
+      this.trackFilter.frequency.setValueAtTime(Math.max(950, this.trackFilter.frequency.value), now);
+      this.trackFilter.frequency.exponentialRampToValueAtTime(20000, now + 0.018);
+    }
     if (this.trackGain && this.trackPlaying) {
-      const base = 0.84;
-      const peak = isPerfect ? 0.98 : 0.92;
+      const base = 1.0;
+      const peak = isPerfect ? 1.06 : 1.02;
       this.trackGain.gain.cancelScheduledValues(now);
-      this.trackGain.gain.setValueAtTime(Math.max(0.76, this.trackGain.gain.value), now);
+      this.trackGain.gain.setValueAtTime(Math.max(0.58, this.trackGain.gain.value), now);
       this.trackGain.gain.linearRampToValueAtTime(peak, now + 0.014);
-      this.trackGain.gain.setTargetAtTime(base, now + 0.04, 0.055);
+      this.trackGain.gain.setTargetAtTime(base, now + 0.045, 0.055);
     }
 
-    // Subtle crisp harmonic pluck layered lightly over the real song
-    const laneIntervals = [0, 2, 4, 5, 7, 9];
+    // Key-matched guitar pluck + harmonic shimmer layered cleanly over the recording
     const idx = Math.max(0, Math.min(5, lane));
-    const freq = midiToFreq(this.getScaleMidi(laneIntervals[idx], isPerfect ? 1 : 0));
+    let midi: number;
+    if (this.activeSongId !== 'synth') {
+      const prof = SONG_KEY_PROFILES[this.activeSongId];
+      midi = prof.rootMidi + prof.intervals[idx] + (isPerfect ? 12 : 0);
+    } else {
+      const laneIntervals = [0, 2, 4, 5, 7, 9];
+      midi = this.getScaleMidi(laneIntervals[idx], isPerfect ? 1 : 0);
+    }
+    const freq = midiToFreq(midi);
+
+    const pluckFilter = this.ctx.createBiquadFilter();
+    pluckFilter.type = 'lowpass';
+    pluckFilter.frequency.setValueAtTime(isPerfect || overdrive ? 4600 : 3200, now);
+    pluckFilter.frequency.exponentialRampToValueAtTime(1100, now + 0.22);
+
+    const pluckGain = this.ctx.createGain();
+    pluckGain.gain.setValueAtTime(0.001, now);
+    pluckGain.gain.linearRampToValueAtTime(isPerfect || overdrive ? 0.135 : 0.095, now + 0.005);
+    pluckGain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+
     const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
     osc.type = 'triangle';
     osc.frequency.setValueAtTime(freq, now);
+    osc.connect(pluckFilter);
+
+    // Subtle 2nd harmonic string shimmer
+    const harmOsc = this.ctx.createOscillator();
+    const harmGain = this.ctx.createGain();
+    harmOsc.type = 'sine';
+    harmOsc.frequency.setValueAtTime(freq * 2, now);
+    harmGain.gain.setValueAtTime(isPerfect || overdrive ? 0.34 : 0.2, now);
+    harmOsc.connect(harmGain);
+    harmGain.connect(pluckFilter);
+
+    // 8ms crisp pick transient
+    if (this.noiseBuffer) {
+      const pickSrc = this.ctx.createBufferSource();
+      pickSrc.buffer = this.noiseBuffer;
+      const pickBp = this.ctx.createBiquadFilter();
+      pickBp.type = 'bandpass';
+      pickBp.frequency.value = 3200;
+      pickBp.Q.value = 1.4;
+      const pickGain = this.ctx.createGain();
+      pickGain.gain.setValueAtTime(0.075, now);
+      pickGain.gain.exponentialRampToValueAtTime(0.001, now + 0.01);
+      pickSrc.connect(pickBp);
+      pickBp.connect(pickGain);
+      pickGain.connect(pluckGain);
+      pickSrc.start(now);
+      pickSrc.stop(now + 0.014);
+    }
+
+    pluckFilter.connect(pluckGain);
+    const pan = this.makePan(idx);
+    if (pan) {
+      pluckGain.connect(pan);
+      pan.connect(this.masterGain);
+    } else {
+      pluckGain.connect(this.masterGain);
+    }
+
+    osc.start(now);
+    osc.stop(now + 0.25);
+    harmOsc.start(now);
+    harmOsc.stop(now + 0.25);
+  }
+
+  /**
+   * Keeps the real song locked at full bright clarity while riding a hold rail,
+   * with a soft key-matched harmonic shimmer tick.
+   */
+  public accentHoldTick(lane: number): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    if (this.trackFilter && this.trackPlaying && this.trackFilter.frequency.value < 19000) {
+      this.trackFilter.frequency.cancelScheduledValues(now);
+      this.trackFilter.frequency.setTargetAtTime(20000, now, 0.02);
+    }
+    if (this.trackGain && this.trackPlaying && this.trackGain.gain.value < 0.98) {
+      this.trackGain.gain.cancelScheduledValues(now);
+      this.trackGain.gain.setTargetAtTime(1.0, now, 0.02);
+    }
+    const idx = Math.max(0, Math.min(5, lane));
+    let midi: number;
+    if (this.activeSongId !== 'synth') {
+      const prof = SONG_KEY_PROFILES[this.activeSongId];
+      midi = prof.rootMidi + prof.intervals[idx] + 12;
+    } else {
+      midi = this.getScaleMidi(idx * 2, 1);
+    }
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(midiToFreq(midi), now);
     gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(isPerfect || overdrive ? 0.095 : 0.065, now + 0.006);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    gain.gain.linearRampToValueAtTime(0.042, now + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
     osc.connect(gain);
     const pan = this.makePan(idx);
     if (pan) {
@@ -493,24 +612,33 @@ export class AudioEngine {
       gain.connect(this.masterGain);
     }
     osc.start(now);
-    osc.stop(now + 0.17);
+    osc.stop(now + 0.15);
   }
 
   /**
-   * Guitar Hero-style miss feedback:
-   * subtle muted-string thud + brief track volume ducking (~0.72x for ~160ms, smoothly recovering).
+   * Interactive miss feedback:
+   * noticeable brief low-pass muffle (~950 Hz) + ~0.58x gain dip + muted-string thud,
+   * auto-recovering gently after ~0.85s if no note arrives, and snapping straight back
+   * to full 20 kHz / 1.0x clarity the instant the player catches the next note.
    */
   public duckTrackMiss(): void {
     if (!this.ctx || !this.masterGain || this.muted) return;
     const now = this.ctx.currentTime;
+    if (this.trackFilter && this.trackPlaying) {
+      this.trackFilter.frequency.cancelScheduledValues(now);
+      this.trackFilter.frequency.setValueAtTime(Math.max(950, this.trackFilter.frequency.value), now);
+      this.trackFilter.frequency.exponentialRampToValueAtTime(950, now + 0.02);
+      this.trackFilter.frequency.setValueAtTime(950, now + 0.22);
+      this.trackFilter.frequency.exponentialRampToValueAtTime(20000, now + 0.85);
+    }
     if (this.trackGain && this.trackPlaying) {
-      const base = 0.84;
-      const ducked = base * 0.72; // ~0.605
+      const base = 1.0;
+      const ducked = 0.58;
       this.trackGain.gain.cancelScheduledValues(now);
       this.trackGain.gain.setValueAtTime(this.trackGain.gain.value, now);
-      this.trackGain.gain.linearRampToValueAtTime(ducked, now + 0.018);
-      this.trackGain.gain.setValueAtTime(ducked, now + 0.15);
-      this.trackGain.gain.setTargetAtTime(base, now + 0.16, 0.055);
+      this.trackGain.gain.linearRampToValueAtTime(ducked, now + 0.02);
+      this.trackGain.gain.setValueAtTime(ducked, now + 0.22);
+      this.trackGain.gain.linearRampToValueAtTime(base, now + 0.85);
     }
     this.playMissThud();
   }

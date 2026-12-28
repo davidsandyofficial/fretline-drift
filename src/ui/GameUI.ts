@@ -76,6 +76,12 @@ export class GameUI {
   private lanePills: HTMLElement[] = [];
   private tapZoneBtns: HTMLButtonElement[] = [];
   private tapZonesRowEl!: HTMLElement;
+  private slideRailEl!: HTMLElement;
+  private slideLaneEls: HTMLElement[] = [];
+  private slideThumbEl!: HTMLElement;
+  private lanesRowEl!: HTMLElement;
+  private legendEls: HTMLElement[] = [];
+  private lastLegendMode: ControlMode | null = null;
   private holdBadgeEl!: HTMLElement;
   private menuStreakEl!: HTMLElement;
   private scStreakEl!: HTMLElement;
@@ -117,21 +123,59 @@ export class GameUI {
     this.setupInstallPrompt();
   }
 
-  private buildControlLegendMarkup(): string {
-    return `
-      <div class="sml-game-legend" role="note" aria-label="Controls guide">
+  private buildControlLegendRows(mode: ControlMode): string {
+    if (mode === 'tap') {
+      return `
         <div class="sml-game-legend-row">
           <span class="sml-game-legend-tag">TAP</span>
-          <span>Lane as notes cross the hit bar (<kbd class="sml-game-kbd">A S D F</kbd> / <kbd class="sml-game-kbd">1-6</kbd> or tap lanes)</span>
+          <span>Lane as notes cross the hit bar (<kbd class="sml-game-kbd">A S D F</kbd> / <kbd class="sml-game-kbd">1-6</kbd> or tap pads)</span>
         </div>
         <div class="sml-game-legend-row">
           <span class="sml-game-legend-tag sml-game-legend-hold">HOLD</span>
-          <span>Key or lane through glowing ribbon tails for long notes</span>
+          <span>Key or lane through glowing ribbon rails for bonus points</span>
         </div>
         <div class="sml-game-legend-row">
           <span class="sml-game-legend-tag sml-game-legend-space">SPACE</span>
-          <span><strong>OVERDRIVE</strong> boost when meter is full (or <strong>STRUM</strong> in Classic mode)</span>
+          <span><strong>OVERDRIVE</strong> boost when meter is full</span>
         </div>
+      `;
+    }
+    if (mode === 'classic') {
+      return `
+        <div class="sml-game-legend-row">
+          <span class="sml-game-legend-tag">STEER</span>
+          <span>Switch strings (<kbd class="sml-game-kbd">←/→</kbd>, <kbd class="sml-game-kbd">A/D</kbd>, <kbd class="sml-game-kbd">1-6</kbd>, or drag)</span>
+        </div>
+        <div class="sml-game-legend-row">
+          <span class="sml-game-legend-tag sml-game-legend-hold">STRUM</span>
+          <span>Press <kbd class="sml-game-kbd">SPACE</kbd> at the hit bar (hold <kbd class="sml-game-kbd">SPACE</kbd> on glowing rails)</span>
+        </div>
+        <div class="sml-game-legend-row">
+          <span class="sml-game-legend-tag sml-game-legend-space">SPACE</span>
+          <span>Fires <strong>OVERDRIVE</strong> automatically when meter is full</span>
+        </div>
+      `;
+    }
+    return `
+      <div class="sml-game-legend-row">
+        <span class="sml-game-legend-tag">SLIDE</span>
+        <span>Across lanes to catch notes at the hit bar (<kbd class="sml-game-kbd">←/→</kbd>, <kbd class="sml-game-kbd">A/D</kbd>, or drag)</span>
+      </div>
+      <div class="sml-game-legend-row">
+        <span class="sml-game-legend-tag sml-game-legend-hold">STAY ON</span>
+        <span>Glowing ribbon rails to hold long notes for bonus points</span>
+      </div>
+      <div class="sml-game-legend-row">
+        <span class="sml-game-legend-tag sml-game-legend-space">SPACE</span>
+        <span><strong>OVERDRIVE</strong> boost when meter is full</span>
+      </div>
+    `;
+  }
+
+  private buildControlLegendMarkup(mode: ControlMode = 'slide'): string {
+    return `
+      <div class="sml-game-legend" data-ref="control-legend" role="note" aria-label="Controls guide">
+        ${this.buildControlLegendRows(mode)}
       </div>
     `;
   }
@@ -149,7 +193,8 @@ export class GameUI {
         <div class="sml-game-field">
           <label class="sml-game-label" for="sml-ctrl-${idSuffix}">Controls</label>
           <select id="sml-ctrl-${idSuffix}" class="sml-game-select" data-ref="select-control-mode">
-            <option value="tap" selected>Tap Lanes (Guitar Hero)</option>
+            <option value="slide" selected>Slide / Glide (Default)</option>
+            <option value="tap">Tap Lanes (A S D F / 1–6)</option>
             <option value="classic">Classic Strum (Arrows + Space)</option>
           </select>
         </div>
@@ -292,6 +337,21 @@ export class GameUI {
               [SPACE] OVERDRIVE
             </button>
           </div>
+          <div class="sml-game-slide-rail" data-ref="slide-rail" data-lanes="4" role="slider" aria-label="Slide across guitar lanes" aria-valuemin="1" aria-valuemax="4" aria-valuenow="1" tabindex="0">
+            <div class="sml-game-slide-thumb" data-ref="slide-thumb"></div>
+            <div class="sml-game-slide-lanes">
+              ${[0, 1, 2, 3, 4, 5]
+                .map(
+                  (idx) => `
+                    <div class="sml-game-slide-lane" data-slide-lane="${idx}" data-active="false" data-holding="false">
+                      <span class="sml-game-slide-key">${APP_CONFIG.laneLabels6[idx]}</span>
+                    </div>
+                  `
+                )
+                .join('')}
+            </div>
+            <span class="sml-game-slide-hint" aria-hidden="true">⇄ SLIDE OR DRAG ACROSS LANES</span>
+          </div>
           <div class="sml-game-tap-zones" data-ref="tap-zones" data-lanes="4" role="group" aria-label="Guitar lane tap zones">
             ${[0, 1, 2, 3, 4, 5]
               .map(
@@ -318,10 +378,10 @@ export class GameUI {
       <div class="sml-game-overlay" data-overlay="menu" data-hidden="false">
         <div class="sml-game-panel">
           <div>
-            <p class="sml-game-kicker">Guitar Hero Rhythm Highway</p>
+            <p class="sml-game-kicker">Song-Synced Rhythm Highway</p>
             <h2 class="sml-game-title">${APP_CONFIG.title}</h2>
             <p class="sml-game-subtitle">
-              Tap &amp; hold along to original guitar tracks by David Sandy or live Web Audio synthesis.
+              Slide along to original songs by David Sandy or live Web Audio synthesis.
             </p>
             <div class="sml-game-streak-pill" data-ref="menu-streak">🔥 Start your Daily Streak · ❄️ 1 Freeze Ready</div>
           </div>
@@ -558,6 +618,11 @@ export class GameUI {
     this.lanePills = Array.from(this.root.querySelectorAll('.sml-game-lane-pill'));
     this.tapZonesRowEl = this.root.querySelector('[data-ref="tap-zones"]')!;
     this.tapZoneBtns = Array.from(this.root.querySelectorAll<HTMLButtonElement>('.sml-game-tap-zone'));
+    this.slideRailEl = this.root.querySelector('[data-ref="slide-rail"]')!;
+    this.slideLaneEls = Array.from(this.root.querySelectorAll<HTMLElement>('.sml-game-slide-lane'));
+    this.slideThumbEl = this.root.querySelector('[data-ref="slide-thumb"]')!;
+    this.lanesRowEl = this.root.querySelector('.sml-game-lanes-row')!;
+    this.legendEls = Array.from(this.root.querySelectorAll<HTMLElement>('[data-ref="control-legend"]'));
     this.holdBadgeEl = this.root.querySelector('[data-ref="hold-badge"]')!;
     this.menuStreakEl = this.root.querySelector('[data-ref="menu-streak"]')!;
     this.scStreakEl = this.root.querySelector('[data-ref="sc-streak"]')!;
@@ -714,7 +779,14 @@ export class GameUI {
         const next = sel.value as ControlMode;
         ctrlModeSels.forEach((o) => (o.value = next));
         this.game.setControlMode(next);
-        this.announce(next === 'tap' ? 'Tap-on-the-beat controls active' : 'Classic Strum controls active');
+        this.syncLegends(next);
+        this.announce(
+          next === 'slide'
+            ? 'Slide controls active'
+            : next === 'tap'
+              ? 'Tap-on-the-beat controls active'
+              : 'Classic Strum controls active'
+        );
       });
     });
 
@@ -740,6 +812,38 @@ export class GameUI {
       btn.addEventListener('pointerup', onUp);
       btn.addEventListener('pointercancel', onUp);
     });
+
+    // Smooth thumb slide rail for Slide (Default) mode
+    let slideActivePointer: number | null = null;
+    const applyRailPointer = (clientX: number) => {
+      const rect = this.slideRailEl.getBoundingClientRect();
+      const norm = (clientX - rect.left) / Math.max(1, rect.width);
+      this.game.slideToNormalized(norm);
+    };
+    this.slideRailEl.addEventListener('pointerdown', (e: PointerEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      slideActivePointer = e.pointerId;
+      try {
+        this.slideRailEl.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore synthetic event
+      }
+      applyRailPointer(e.clientX);
+    });
+    this.slideRailEl.addEventListener('pointermove', (e: PointerEvent) => {
+      if (slideActivePointer !== e.pointerId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      applyRailPointer(e.clientX);
+    });
+    const endRailPointer = (e: PointerEvent) => {
+      if (slideActivePointer === e.pointerId) {
+        slideActivePointer = null;
+      }
+    };
+    this.slideRailEl.addEventListener('pointerup', endRailPointer);
+    this.slideRailEl.addEventListener('pointercancel', endRailPointer);
 
     cbToggles.forEach((t) => {
       t.addEventListener('change', () => {
@@ -906,6 +1010,15 @@ export class GameUI {
     this.calBtnRefs.forEach((b) => (b.textContent = 'Tap to Calibrate'));
   }
 
+  private syncLegends(mode: ControlMode): void {
+    if (this.lastLegendMode === mode) return;
+    this.lastLegendMode = mode;
+    const html = this.buildControlLegendRows(mode);
+    this.legendEls.forEach((el) => {
+      el.innerHTML = html;
+    });
+  }
+
   private updateHud(snap: HudSnapshot): void {
     this.root.dataset.phase = snap.phase;
     this.menuOverlay.dataset.hidden = snap.phase === 'menu' ? 'false' : 'true';
@@ -1006,14 +1119,52 @@ export class GameUI {
           : `[SPACE] OVERDRIVE (${odPct}%)`;
     }
 
+    this.syncLegends(snap.settings.controlMode);
+
     // Hold Rail indicator badge
     const holding = snap.activeHoldLane !== null;
     this.holdBadgeEl.dataset.show = snap.phase === 'playing' && (holding || snap.approachingHold) ? 'true' : 'false';
     this.holdBadgeEl.dataset.active = holding ? 'true' : 'false';
-    this.holdBadgeEl.textContent = holding ? 'HOLDING +15 ⚡' : 'HOLD LONG NOTE';
+    this.holdBadgeEl.textContent = holding
+      ? 'HOLDING +15 ⚡'
+      : snap.settings.controlMode === 'slide'
+        ? 'STAY ON GLOWING RAIL'
+        : 'HOLD LONG NOTE';
 
-    // Sync tap zones & lane pills to 4-lane or 6-string mode
+    // Toggle Slide Rail (Slide default) vs Tap Zones (Tap mode) vs Lane Pills (Classic mode)
     const laneCount = snap.laneCount;
+    const ctrl = snap.settings.controlMode;
+    this.slideRailEl.style.display = ctrl === 'slide' ? '' : 'none';
+    this.tapZonesRowEl.style.display = ctrl === 'tap' ? '' : 'none';
+    this.lanesRowEl.style.display = ctrl === 'classic' ? '' : 'none';
+
+    if (ctrl === 'slide') {
+      this.slideRailEl.dataset.lanes = String(laneCount);
+      this.slideRailEl.setAttribute('aria-valuemax', String(laneCount));
+      this.slideRailEl.setAttribute('aria-valuenow', String(snap.activeLane + 1));
+      const thumbW = 100 / laneCount;
+      this.slideThumbEl.style.width = `${thumbW}%`;
+      this.slideThumbEl.style.transform = `translateX(${snap.activeLane * 100}%)`;
+      this.slideThumbEl.dataset.holding = holding ? 'true' : 'false';
+      this.slideLaneEls.forEach((el, i) => {
+        const visible = i < laneCount;
+        el.style.display = visible ? '' : 'none';
+        if (!visible) return;
+        el.dataset.active = i === snap.activeLane ? 'true' : 'false';
+        el.dataset.holding = snap.activeHoldLane === i ? 'true' : 'false';
+        const keyEl = el.querySelector('.sml-game-slide-key');
+        if (keyEl) {
+          if (laneCount === 4) {
+            const sym = snap.colorblindMode ? `${APP_CONFIG.colorblindLaneSymbols4[i]} ` : '';
+            keyEl.textContent = `${sym}${i + 1}`;
+          } else {
+            const sym = snap.colorblindMode ? `${APP_CONFIG.colorblindLaneSymbols[i]} ` : '';
+            keyEl.textContent = `${sym}${APP_CONFIG.laneLabels6[i]}`;
+          }
+        }
+      });
+    }
+
     this.tapZonesRowEl.dataset.lanes = String(laneCount);
     this.tapZoneBtns.forEach((btn, i) => {
       const visible = i < laneCount;

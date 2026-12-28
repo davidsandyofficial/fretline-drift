@@ -7,7 +7,7 @@ export type QualityTier = 'ultra' | 'balanced' | 'low';
 export type SongSection = 'INTRO' | 'VERSE' | 'CHORUS' | 'BRIDGE' | 'FINALE';
 export type SongId = 'floor' | 'threadbare' | 'refuge' | 'synth';
 export type LaneMode = '4lane' | '6string';
-export type ControlMode = 'tap' | 'classic';
+export type ControlMode = 'slide' | 'tap' | 'classic';
 
 export type TimingGrade = 'PERFECT' | 'GREAT' | 'GOOD' | 'MISS' | 'ACTIVE!' | 'CLOSE!';
 export type TimingDrift = 'EARLY' | 'LATE' | '';
@@ -65,6 +65,9 @@ export interface SongChartData {
   holdNotes: number;
   chordNotes: number;
   avgNotesPerSec: number;
+  detectedKey?: string;
+  detectedMode?: string;
+  rootMidi?: number;
   sections: SongChartSection[];
   notes: SongChartNote[];
 }
