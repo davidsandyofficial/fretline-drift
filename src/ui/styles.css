@@ -1347,3 +1347,177 @@
   color: rgba(226, 232, 240, 0.68);
   pointer-events: none;
 }
+
+
+/* Real Guitar (Mic) Check Panel */
+.sml-game-mic-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 217, 192, 0.25);
+  background: rgba(10, 18, 30, 0.65);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sml-game-mic-box[data-open="true"] {
+  border-color: rgba(56, 217, 192, 0.55);
+  box-shadow: 0 0 0 1px rgba(56, 217, 192, 0.2);
+}
+
+.sml-game-mic-status {
+  font-size: 12px;
+  font-weight: 600;
+  color: #9bb4ce;
+}
+
+.sml-game-mic-status[data-status="active"] {
+  color: #38d9c0;
+}
+
+.sml-game-mic-status[data-status="denied"],
+.sml-game-mic-status[data-status="unavailable"] {
+  color: #f6b26b;
+}
+
+.sml-game-mic-strings {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 5px;
+}
+
+.sml-game-mic-string {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 5px 2px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 12px;
+  color: #dbe8f5;
+  transition: transform 0.08s ease, background 0.12s ease, border-color 0.12s ease;
+}
+
+.sml-game-mic-string small {
+  font-size: 10px;
+  color: #8fa6bf;
+}
+
+.sml-game-mic-string[data-active="true"] {
+  background: rgba(56, 217, 192, 0.26);
+  border-color: #38d9c0;
+  color: #ffffff;
+  transform: translateY(-1px);
+}
+
+.sml-game-mic-live-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sml-game-mic-hz {
+  min-width: 86px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #e6f1ff;
+}
+
+.sml-game-mic-meter-wrap {
+  flex: 1;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.sml-game-mic-meter-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #38d9c0, #ffd166);
+  transition: width 0.06s linear;
+}
+
+.sml-game-mic-note {
+  margin: 0;
+  font-size: 11px;
+  color: #93abc4;
+}
+
+/* Non-intrusive End-of-Run Sandy Music Lab Funnel Card */
+.sml-game-offer-card {
+  position: relative;
+  margin-top: 2px;
+  padding: 11px 32px 11px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 209, 102, 0.32);
+  background: rgba(255, 209, 102, 0.08);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sml-game-offer-card[data-show="false"] {
+  display: none;
+}
+
+.sml-game-offer-dismiss {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #b7c8db;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.sml-game-offer-dismiss:hover,
+.sml-game-offer-dismiss:focus-visible {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.sml-game-offer-eyebrow {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #ffd166;
+}
+
+.sml-game-offer-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: #f4f8fc;
+}
+
+.sml-game-offer-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #c5d6e8;
+}
+
+.sml-game-offer-cta {
+  display: inline-block;
+  margin-top: 4px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #38d9c0;
+  text-decoration: none;
+}
+
+.sml-game-offer-cta:hover,
+.sml-game-offer-cta:focus-visible {
+  text-decoration: underline;
+}

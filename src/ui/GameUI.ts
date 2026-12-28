@@ -1,5 +1,5 @@
-import { trackEvent } from '../analytics';
-import { APP_CONFIG, SONG_ORDER, SONG_TRACKS } from '../config';
+import { accuracyBucket, trackEvent } from '../analytics';
+import { APP_CONFIG, FUNNEL_OFFERS, OPEN_GUITAR_STRINGS, SONG_ORDER, SONG_TRACKS, type FunnelOffer } from '../config';
 import { FretlineGame } from '../game/FretlineGame';
 import type {
   BpmTier,
@@ -7,6 +7,7 @@ import type {
   DailyStreakState,
   HudSnapshot,
   LaneMode,
+  MicReading,
   MusicalKey,
   MusicalMode,
   QualityTier,
@@ -102,6 +103,20 @@ export class GameUI {
   private scHitsEl!: HTMLElement;
   private scMetaEl!: HTMLElement;
   private scXLink!: HTMLAnchorElement;
+  private scOfferCardEl!: HTMLElement;
+  private scOfferEyebrowEl!: HTMLElement;
+  private scOfferTitleEl!: HTMLElement;
+  private scOfferDescEl!: HTMLElement;
+  private scOfferCtaEl!: HTMLAnchorElement;
+  private activeOffer: FunnelOffer | null = null;
+  private ctrlModeSels: HTMLSelectElement[] = [];
+  private laneModeSels: HTMLSelectElement[] = [];
+  private micCheckPanels: HTMLElement[] = [];
+  private micStatusEls: HTMLElement[] = [];
+  private micTestBtns: HTMLButtonElement[] = [];
+  private micHzEls: HTMLElement[] = [];
+  private micMeterEls: HTMLElement[] = [];
+  private micStringEls: HTMLElement[] = [];
 
   constructor(root: HTMLElement, isEmbed: boolean, initial?: InitialChallengeParams) {
     this.root = root;
@@ -133,6 +148,22 @@ export class GameUI {
         <div class="sml-game-legend-row">
           <span class="sml-game-legend-tag sml-game-legend-hold">HOLD</span>
           <span>Key or lane through glowing ribbon rails for bonus points</span>
+        </div>
+        <div class="sml-game-legend-row">
+          <span class="sml-game-legend-tag sml-game-legend-space">SPACE</span>
+          <span><strong>OVERDRIVE</strong> boost when meter is full</span>
+        </div>
+      `;
+    }
+    if (mode === 'mic') {
+      return `
+        <div class="sml-game-legend-row">
+          <span class="sml-game-legend-tag">PLUCK</span>
+          <span>Open guitar strings <strong>E A D G B e</strong> on your real guitar (on-device mic)</span>
+        </div>
+        <div class="sml-game-legend-row">
+          <span class="sml-game-legend-tag sml-game-legend-hold">RING OUT</span>
+          <span>Let notes ring on glowing ribbon rails for hold bonuses</span>
         </div>
         <div class="sml-game-legend-row">
           <span class="sml-game-legend-tag sml-game-legend-space">SPACE</span>
@@ -196,6 +227,7 @@ export class GameUI {
             <option value="slide" selected>Slide / Glide (Default)</option>
             <option value="tap">Tap Lanes (A S D F / 1–6)</option>
             <option value="classic">Classic Strum (Arrows + Space)</option>
+            <option value="mic">Real Guitar (Mic · 6-String)</option>
           </select>
         </div>
       </div>
@@ -209,6 +241,49 @@ export class GameUI {
     }
     const dayWord = st.streak === 1 ? 'day' : 'days';
     return `🔥 ${st.streak}-${dayWord} streak (Best ${st.bestStreak}) · ${freezeText}`;
+  }
+
+  private buildMicCheckMarkup(idSuffix: string): string {
+    const stringPills = OPEN_GUITAR_STRINGS.map(
+      (s) =>
+        `<span class="sml-game-mic-string" data-mic-string="${s.lane}" data-active="false"><strong>${s.name}</strong><small>${Math.round(s.hz)}Hz</small></span>`
+    ).join('');
+    return `
+      <div class="sml-game-mic-box" data-ref="mic-check-panel" data-open="false">
+        <div class="sml-game-cal-head">
+          <span class="sml-game-label">Real Guitar Mic Check</span>
+          <span class="sml-game-mic-status" data-ref="mic-status">Idle</span>
+        </div>
+        <div class="sml-game-mic-strings" role="group" aria-label="Detected open guitar strings">
+          ${stringPills}
+        </div>
+        <div class="sml-game-mic-live-row">
+          <span class="sml-game-mic-hz" data-ref="mic-hz">-- Hz</span>
+          <div class="sml-game-mic-meter-wrap" aria-hidden="true">
+            <div class="sml-game-mic-meter-fill" data-ref="mic-meter"></div>
+          </div>
+          <button type="button" class="sml-game-mini-btn" data-action="test-mic" data-ref="mic-test-btn">
+            Test Mic
+          </button>
+        </div>
+        <div class="sml-game-cal-head" style="margin-top:6px;">
+          <label class="sml-game-label" for="sml-mic-cal-${idSuffix}">Mic Latency Offset</label>
+          <span class="sml-game-cal-val" data-ref="mic-cal-val">0 ms</span>
+        </div>
+        <input
+          id="sml-mic-cal-${idSuffix}"
+          type="range"
+          min="-150"
+          max="150"
+          step="5"
+          value="0"
+          class="sml-game-range"
+          data-ref="mic-cal-slider"
+          aria-label="Real guitar microphone latency offset in milliseconds"
+        />
+        <p class="sml-game-mic-note">On-device pitch detection only — zero audio leaves your browser.</p>
+      </div>
+    `;
   }
 
   private buildCalibrationMarkup(idSuffix: string): string {
@@ -445,6 +520,7 @@ export class GameUI {
                 </select>
               </div>
               ${this.buildCalibrationMarkup('menu')}
+              ${this.buildMicCheckMarkup('menu')}
               <label class="sml-game-toggle-row">
                 <input type="checkbox" data-ref="daily-challenge" />
                 <span>Daily Challenge (same chart for everyone today)</span>
@@ -474,6 +550,7 @@ export class GameUI {
           ${this.buildControlLegendMarkup()}
           ${this.buildModeTogglesMarkup('pause')}
           ${this.buildCalibrationMarkup('pause')}
+          ${this.buildMicCheckMarkup('pause')}
           <label class="sml-game-toggle-row">
             <input type="checkbox" data-ref="colorblind-mode" />
             <span>Colorblind-safe palette &amp; distinct shapes</span>
@@ -545,6 +622,14 @@ export class GameUI {
           <div class="sml-game-btn-row">
             <button type="button" class="sml-game-secondary-btn" data-action="copy-score">Copy Challenge</button>
             <a class="sml-game-secondary-btn" data-ref="sc-x" href="#" target="_blank" rel="noopener noreferrer">Share on X</a>
+          </div>
+
+          <div class="sml-game-offer-card" data-ref="sc-offer-card" data-show="false" role="region" aria-label="Recommended guitar resource">
+            <button type="button" class="sml-game-offer-dismiss" data-action="dismiss-offer" aria-label="Dismiss recommendation">×</button>
+            <p class="sml-game-offer-eyebrow" data-ref="sc-offer-eyebrow">Sandy Music Lab</p>
+            <p class="sml-game-offer-title" data-ref="sc-offer-title">Free Online Guitar Tuner</p>
+            <p class="sml-game-offer-desc" data-ref="sc-offer-desc"></p>
+            <a class="sml-game-offer-cta" data-ref="sc-offer-cta" href="https://sandymusiclab.com/tools/guitar-tuner/" target="_blank" rel="noopener noreferrer">Open Free Tuner ↗</a>
           </div>
 
           <details class="sml-game-options">
@@ -654,6 +739,17 @@ export class GameUI {
     this.scGoodEl = this.root.querySelector('[data-ref="sc-good"]')!;
     this.scMissEl = this.root.querySelector('[data-ref="sc-miss"]')!;
     this.scXLink = this.root.querySelector('[data-ref="sc-x"]')!;
+    this.scOfferCardEl = this.root.querySelector('[data-ref="sc-offer-card"]')!;
+    this.scOfferEyebrowEl = this.root.querySelector('[data-ref="sc-offer-eyebrow"]')!;
+    this.scOfferTitleEl = this.root.querySelector('[data-ref="sc-offer-title"]')!;
+    this.scOfferDescEl = this.root.querySelector('[data-ref="sc-offer-desc"]')!;
+    this.scOfferCtaEl = this.root.querySelector('[data-ref="sc-offer-cta"]')!;
+    this.micCheckPanels = Array.from(this.root.querySelectorAll<HTMLElement>('[data-ref="mic-check-panel"]'));
+    this.micStatusEls = Array.from(this.root.querySelectorAll<HTMLElement>('[data-ref="mic-status"]'));
+    this.micTestBtns = Array.from(this.root.querySelectorAll<HTMLButtonElement>('[data-ref="mic-test-btn"]'));
+    this.micHzEls = Array.from(this.root.querySelectorAll<HTMLElement>('[data-ref="mic-hz"]'));
+    this.micMeterEls = Array.from(this.root.querySelectorAll<HTMLElement>('[data-ref="mic-meter"]'));
+    this.micStringEls = Array.from(this.root.querySelectorAll<HTMLElement>('[data-mic-string]'));
   }
 
   private announce(message: string): void {
@@ -677,6 +773,87 @@ export class GameUI {
     const calVals = Array.from(this.root.querySelectorAll<HTMLElement>('[data-ref="cal-val"]'));
     const laneModeSels = Array.from(this.root.querySelectorAll<HTMLSelectElement>('[data-ref="select-lane-mode"]'));
     const ctrlModeSels = Array.from(this.root.querySelectorAll<HTMLSelectElement>('[data-ref="select-control-mode"]'));
+    this.laneModeSels = laneModeSels;
+    this.ctrlModeSels = ctrlModeSels;
+    const micCalSliders = Array.from(this.root.querySelectorAll<HTMLInputElement>('[data-ref="mic-cal-slider"]'));
+    const micCalVals = Array.from(this.root.querySelectorAll<HTMLElement>('[data-ref="mic-cal-val"]'));
+    const menuOptionsEl = this.menuOverlay.querySelector<HTMLDetailsElement>('.sml-game-options');
+
+    const syncMicCalUI = (ms: number) => {
+      micCalSliders.forEach((sl) => (sl.value = String(ms)));
+      micCalVals.forEach((v) => (v.textContent = `${ms > 0 ? '+' : ''}${ms} ms`));
+    };
+    syncMicCalUI(this.game.getMicLatencyMs());
+
+    micCalSliders.forEach((sl) => {
+      sl.addEventListener('input', () => {
+        const ms = Number(sl.value);
+        this.game.setMicLatencyMs(ms);
+        syncMicCalUI(ms);
+      });
+    });
+
+    this.game.setMicCallbacks({
+      onReading: (reading: MicReading) => {
+        const hzText =
+          reading.freq > 0
+            ? `${reading.stringLabel} · ${reading.freq.toFixed(1)} Hz`
+            : '-- Hz';
+        this.micHzEls.forEach((el) => (el.textContent = hzText));
+        const pct = Math.round(Math.max(0, Math.min(1, reading.rms)) * 100);
+        this.micMeterEls.forEach((el) => (el.style.width = `${pct}%`));
+        this.micStringEls.forEach((el) => {
+          const lane = Number(el.dataset.micString ?? '-1');
+          el.dataset.active = reading.lane === lane ? 'true' : 'false';
+        });
+      },
+      onFallback: (message: string) => {
+        ctrlModeSels.forEach((o) => (o.value = 'slide'));
+        this.syncLegends('slide');
+        this.showToast(message);
+        this.announce(message);
+      },
+    });
+
+    this.micTestBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (this.game.isMicActive()) {
+          this.game.stopMic();
+          this.micHzEls.forEach((el) => (el.textContent = '-- Hz'));
+          this.micMeterEls.forEach((el) => (el.style.width = '0%'));
+          this.micStringEls.forEach((el) => (el.dataset.active = 'false'));
+          this.showToast('Mic test stopped');
+          return;
+        }
+        void this.game.startMic().then((res) => {
+          if (res.ok) {
+            this.showToast('Mic active — pluck open strings E A D G B e');
+          } else {
+            this.showToast(res.message);
+          }
+        });
+      });
+    });
+
+    this.scOfferCtaEl.addEventListener('click', () => {
+      if (!this.activeOffer || !this.lastSummary) return;
+      trackEvent('offer_click', {
+        offer_id: this.activeOffer.id,
+        song: this.lastSummary.song,
+        control_mode: this.lastSummary.controlMode,
+      });
+    });
+
+    this.root.querySelector('[data-action="dismiss-offer"]')?.addEventListener('click', () => {
+      this.scOfferCardEl.dataset.show = 'false';
+      if (this.activeOffer && this.lastSummary) {
+        trackEvent('offer_dismiss', {
+          offer_id: this.activeOffer.id,
+          song: this.lastSummary.song,
+          control_mode: this.lastSummary.controlMode,
+        });
+      }
+    });
 
     const defaultQuality: QualityTier = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent)
       ? 'balanced'
@@ -778,6 +955,11 @@ export class GameUI {
       sel.addEventListener('change', () => {
         const next = sel.value as ControlMode;
         ctrlModeSels.forEach((o) => (o.value = next));
+        if (next === 'mic') {
+          laneModeSels.forEach((o) => (o.value = '6string'));
+          if (menuOptionsEl) menuOptionsEl.open = true;
+          this.micCheckPanels.forEach((p) => (p.dataset.open = 'true'));
+        }
         this.game.setControlMode(next);
         this.syncLegends(next);
         this.announce(
@@ -785,7 +967,9 @@ export class GameUI {
             ? 'Slide controls active'
             : next === 'tap'
               ? 'Tap-on-the-beat controls active'
-              : 'Classic Strum controls active'
+              : next === 'mic'
+                ? 'Real Guitar microphone mode selected, switched to 6-string view'
+                : 'Classic Strum controls active'
         );
       });
     });
@@ -1131,12 +1315,37 @@ export class GameUI {
         ? 'STAY ON GLOWING RAIL'
         : 'HOLD LONG NOTE';
 
-    // Toggle Slide Rail (Slide default) vs Tap Zones (Tap mode) vs Lane Pills (Classic mode)
+    // Toggle Slide Rail (Slide default) vs Tap Zones (Tap mode) vs Lane Pills (Classic / Real Guitar Mic mode)
     const laneCount = snap.laneCount;
     const ctrl = snap.settings.controlMode;
     this.slideRailEl.style.display = ctrl === 'slide' ? '' : 'none';
     this.tapZonesRowEl.style.display = ctrl === 'tap' ? '' : 'none';
-    this.lanesRowEl.style.display = ctrl === 'classic' ? '' : 'none';
+    this.lanesRowEl.style.display = ctrl === 'classic' || ctrl === 'mic' ? '' : 'none';
+
+    this.ctrlModeSels.forEach((s) => {
+      if (s.value !== ctrl) s.value = ctrl;
+    });
+    this.laneModeSels.forEach((s) => {
+      if (s.value !== snap.settings.laneMode) s.value = snap.settings.laneMode;
+    });
+
+    const micStatusLabel =
+      snap.micStatus === 'active'
+        ? 'Listening'
+        : snap.micStatus === 'starting'
+          ? 'Starting…'
+          : snap.micStatus === 'denied'
+            ? 'Permission Denied'
+            : snap.micStatus === 'unavailable'
+              ? 'No Mic Found'
+              : 'Idle';
+    this.micStatusEls.forEach((el) => {
+      el.textContent = micStatusLabel;
+      el.dataset.status = snap.micStatus;
+    });
+    this.micTestBtns.forEach((btn) => {
+      btn.textContent = snap.micStatus === 'active' ? 'Stop Mic' : 'Test Mic';
+    });
 
     if (ctrl === 'slide') {
       this.slideRailEl.dataset.lanes = String(laneCount);
@@ -1228,6 +1437,28 @@ export class GameUI {
     } else {
       this.scSpotifyEl.dataset.show = 'false';
     }
+
+    const offer: FunnelOffer =
+      summary.accuracy < 78 || summary.controlMode === 'mic'
+        ? FUNNEL_OFFERS.tuner
+        : summary.grade === 'S+' || summary.grade === 'S'
+          ? FUNNEL_OFFERS.kit
+          : (summary.seed + summary.hits) % 2 === 0
+            ? FUNNEL_OFFERS.chords
+            : FUNNEL_OFFERS.campfire;
+    this.activeOffer = offer;
+    this.scOfferEyebrowEl.textContent = offer.eyebrow;
+    this.scOfferTitleEl.textContent = offer.title;
+    this.scOfferDescEl.textContent = offer.description;
+    this.scOfferCtaEl.textContent = offer.cta;
+    this.scOfferCtaEl.href = offer.url;
+    this.scOfferCardEl.dataset.show = 'true';
+    trackEvent('offer_impression', {
+      offer_id: offer.id,
+      song: summary.song,
+      accuracy_bucket: accuracyBucket(summary.accuracy),
+      control_mode: summary.controlMode,
+    });
 
     const tweetText = this.formatShareText(summary);
     this.scXLink.href = `https://twitter.com/intent/tweet?text=${encodeURIComponent(tweetText)}&hashtags=${encodeURIComponent(APP_CONFIG.xShareHashtags)}`;

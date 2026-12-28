@@ -7,7 +7,17 @@ export type QualityTier = 'ultra' | 'balanced' | 'low';
 export type SongSection = 'INTRO' | 'VERSE' | 'CHORUS' | 'BRIDGE' | 'FINALE';
 export type SongId = 'floor' | 'threadbare' | 'refuge' | 'synth';
 export type LaneMode = '4lane' | '6string';
-export type ControlMode = 'slide' | 'tap' | 'classic';
+export type ControlMode = 'slide' | 'tap' | 'classic' | 'mic';
+export type MicStatus = 'idle' | 'starting' | 'active' | 'denied' | 'unavailable';
+
+export interface MicReading {
+  freq: number;
+  cents: number;
+  lane: number | null;
+  stringLabel: string;
+  rms: number;
+  clarity: number;
+}
 
 export type TimingGrade = 'PERFECT' | 'GREAT' | 'GOOD' | 'MISS' | 'ACTIVE!' | 'CLOSE!';
 export type TimingDrift = 'EARLY' | 'LATE' | '';
@@ -126,6 +136,9 @@ export interface HudSnapshot {
   contextLost: boolean;
   audioLoading: boolean;
   calibrationMs: number;
+  micLatencyMs: number;
+  micStatus: MicStatus;
+  micActiveLane: number | null;
   colorblindMode: boolean;
   settings: RunSettings;
   dailyStreak: DailyStreakState;

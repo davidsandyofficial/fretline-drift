@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.0.0] - 2026-12-27
+
+### Added
+- **Optional Real Guitar Mode (On-Device Mic Pitch Detection):** Play with a real acoustic or electric guitar via `public/pitch-worklet.js` (`AudioWorkletProcessor` running McLeod Pitch Method / NSDF + RMS onset detection strictly on-device, with automatic `AnalyserNode` fallback). Detects all 6 open strings (E2 82.41 Hz, A2 110.00 Hz, D3 146.83 Hz, G3 196.00 Hz, B3 246.94 Hz, E4 329.63 Hz) with octave/harmonic sanity checks, auto-switches to 6-string view, includes a live Mic Check & saved Mic Latency Offset slider (`-150 ms` to `+150 ms`), and falls back gracefully to Slide mode if mic permission is denied or unavailable.
+- **Non-Intrusive End-of-Run Sandy Music Lab Funnel:** Single small, dismissible contextual recommendation card inside the Scorecard (Free Online Guitar Tuner for lower accuracy or Real Guitar runs; Free 43-Chord Chart Pack, Campfire Songbook, or Beginner Acoustic Guitar & Songwriting Kit for solid runs) with GA4 `offer_impression`, `offer_click`, and `offer_dismiss` tracking.
+
+### Changed
+- Kept **Slide / Glide** as the default control mode while adding **Real Guitar (Mic)** alongside **Tap Lanes** and **Classic Strum**.
+- Updated `public/_headers` `Permissions-Policy` to allow `microphone=(self)` and bumped Service Worker cache to `fretline-drift-v2.0.0`.
+
 ## [1.3.1] - 2026-12-27
 
 ### Changed

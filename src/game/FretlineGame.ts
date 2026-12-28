@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { AudioEngine } from '../audio/AudioEngine';
+import { MicPitchEngine, type MicStartResult } from '../audio/MicPitchEngine';
 import { accuracyBucket, trackEvent } from '../analytics';
 import { APP_CONFIG, SONG_TRACKS } from '../config';
 import { CANYON_FRAGMENT_SHADER, CANYON_VERTEX_SHADER } from '../shaders/canyonShader';
@@ -15,6 +16,8 @@ import type {
   GamePhase,
   HudSnapshot,
   LaneMode,
+  MicReading,
+  MicStatus,
   MusicalKey,
   MusicalMode,
   QualityTier,
@@ -247,6 +250,12 @@ export class FretlineGame {
   private targetScore: number | null = null;
   private audioLoading = false;
   private calibrationMs = 0;
+  private micLatencyMs = 0;
+  private mic = new MicPitchEngine();
+  private micStatus: MicStatus = 'idle';
+  private micActiveLane: number | null = null;
+  private onMicReading?: (reading: MicReading) => void;
+  private onMicFallback?: (message: string) => void;
   private colorblindMode = false;
   private activeEnvKey: MusicalMode | 'Overdrive' = 'Major';
   private activeSongChart: SongChartData | null = null;
@@ -368,6 +377,10 @@ export class FretlineGame {
       if (Number.isFinite(savedCal)) {
         this.calibrationMs = Math.max(-150, Math.min(150, Math.round(savedCal)));
       }
+      const savedMicCal = Number(localStorage.getItem('sml_fd_mic_latency_ms'));
+      if (Number.isFinite(savedMicCal)) {
+        this.micLatencyMs = Math.max(-150, Math.min(150, Math.round(savedMicCal)));
+      }
       this.colorblindMode = localStorage.getItem('sml_fd_colorblind') === '1';
       const savedLane = localStorage.getItem('sml_fd_lane_mode');
       if (savedLane === '4lane' || savedLane === '6string') {
@@ -385,6 +398,18 @@ export class FretlineGame {
     this.scene.environment = this.textures.envMap;
 
     this.initSharedMaterials();
+    this.mic.setCallbacks({
+      onReading: (reading) => {
+        this.micActiveLane = reading.lane;
+        this.onMicReading?.(reading);
+      },
+      onPluck: (lane) => {
+        this.triggerMicPluck(lane);
+      },
+      onSustainChange: (lane) => {
+        this.micActiveLane = lane;
+      },
+    });
     this.shards = new PhysicsShards(this.scene);
     void this.shards.init();
 
@@ -1064,7 +1089,100 @@ export class FretlineGame {
     this.emitHud();
   }
 
+  public setMicCallbacks(opts: {
+    onReading?: (reading: MicReading) => void;
+    onFallback?: (message: string) => void;
+  }): void {
+    this.onMicReading = opts.onReading;
+    this.onMicFallback = opts.onFallback;
+  }
+
+  public getMicLatencyMs(): number {
+    return this.micLatencyMs;
+  }
+
+  public setMicLatencyMs(ms: number): void {
+    this.micLatencyMs = Math.max(-150, Math.min(150, Math.round(ms)));
+    try {
+      localStorage.setItem('sml_fd_mic_latency_ms', String(this.micLatencyMs));
+    } catch {
+      // Ignore storage restrictions
+    }
+    this.emitHud();
+  }
+
+  public getMicStatus(): MicStatus {
+    return this.micStatus;
+  }
+
+  public isMicActive(): boolean {
+    return this.mic.isActive();
+  }
+
+  public async startMic(): Promise<MicStartResult> {
+    this.micStatus = 'starting';
+    this.emitHud();
+    const res = await this.mic.start();
+    if (res.ok) {
+      this.micStatus = 'active';
+    } else {
+      this.micStatus = res.reason === 'denied' ? 'denied' : 'unavailable';
+    }
+    this.emitHud();
+    return res;
+  }
+
+  public stopMic(): void {
+    this.mic.stop();
+    this.micStatus = 'idle';
+    this.micActiveLane = null;
+    this.emitHud();
+  }
+
+  public async enableMicMode(): Promise<boolean> {
+    if (this.settings.laneMode !== '6string') {
+      this.settings = { ...this.settings, laneMode: '6string' };
+      try {
+        localStorage.setItem('sml_fd_lane_mode', '6string');
+      } catch {
+        // Ignore storage restrictions
+      }
+      this.syncLaneLayout();
+    }
+    this.settings = { ...this.settings, controlMode: 'mic' };
+    this.emitHud();
+
+    const res = await this.startMic();
+    if (!res.ok) {
+      // Graceful fallback to Slide mode
+      this.settings = { ...this.settings, controlMode: 'slide' };
+      try {
+        localStorage.setItem('sml_fd_control_mode_v2', 'slide');
+      } catch {
+        // Ignore storage restrictions
+      }
+      this.emitHud();
+      this.onMicFallback?.(res.message);
+      return false;
+    }
+
+    try {
+      localStorage.setItem('sml_fd_control_mode_v2', 'mic');
+    } catch {
+      // Ignore storage restrictions
+    }
+    this.emitHud();
+    return true;
+  }
+
   public setControlMode(controlMode: ControlMode): void {
+    if (controlMode === 'mic') {
+      void this.enableMicMode();
+      return;
+    }
+    if (this.settings.controlMode === 'mic' && this.mic.isActive()) {
+      this.stopMic();
+    }
     if (this.settings.controlMode === controlMode) return;
     this.settings = { ...this.settings, controlMode };
     try {
@@ -1490,8 +1608,76 @@ export class FretlineGame {
     }
   }
 
+  private triggerMicPluck(lane: number): void {
+    const count = this.getLaneCount();
+    const clamped = Math.max(0, Math.min(count - 1, lane));
+    this.setLane(clamped);
+    this.stringEnergy[clamped] = 1.0;
+    this.pickScalePulse = Math.max(this.pickScalePulse, 0.24);
+
+    if (this.phase !== 'playing' || this.finaleCoastTimer > 0) return;
+    if (this.settings.controlMode !== 'mic') return;
+
+    this.audio.unlock();
+    const judgedTime = this.getJudgedSongTime();
+    const micWindowMs = STRUM_WINDOW_MS + 25;
+
+    let bestNote: NoteEntity | null = null;
+    let bestAbsMs = Infinity;
+    let bestDeltaMs = 0;
+
+    for (const note of this.notes) {
+      if (note.resolved || note.holding) continue;
+      if (note.kind === 'obstacle') continue;
+      const deltaMs = (judgedTime - note.targetTime) * 1000;
+      const absMs = Math.abs(deltaMs);
+      if (absMs > micWindowMs) continue;
+      const laneMatch =
+        note.kind === 'chord' ||
+        note.lane === clamped ||
+        (this.overdriveActive && Math.abs(note.lane - clamped) <= 1);
+      if (laneMatch && absMs < bestAbsMs) {
+        bestNote = note;
+        bestAbsMs = absMs;
+        bestDeltaMs = deltaMs;
+      }
+    }
+
+    if (bestNote) {
+      if (bestNote.kind === 'sustain') {
+        bestNote.holding = true;
+        this.activeHoldLane = bestNote.lane;
+        const timing = this.evaluateTiming(bestDeltaMs);
+        this.recordTiming(timing.grade, timing.drift);
+        this.recordSegment(timing.grade === 'PERFECT' ? 'perfect' : 'good');
+        const prevCombo = this.combo;
+        this.hits++;
+        this.combo++;
+        if (this.combo > this.maxCombo) this.maxCombo = this.combo;
+        this.checkComboMilestone(prevCombo);
+        this.score += Math.round(110 * timing.scoreScale * this.getMultiplier());
+        if (!this.overdriveActive) {
+          this.overdriveCharge = Math.min(1, this.overdriveCharge + 0.055);
+        }
+        if (this.usingRealTrack) {
+          this.audio.accentTrackHit(bestNote.lane, timing.grade === 'PERFECT', this.overdriveActive);
+        } else {
+          this.audio.playGuitarPluck(bestNote.lane, this.combo, this.overdriveActive);
+        }
+        const pal = BIOME_PALETTES[this.settings.mode];
+        const col = bestNote.lane < count / 2 ? pal.bassHex : pal.trebleHex;
+        this.spawnPulseRing(col, 1.35);
+        this.flashImpact(laneToX(bestNote.lane, count), col, 5.2);
+        this.shards.spawnBurst(bestNote.mesh.position, col, 8, 1.0);
+      } else {
+        this.resolveHit(bestNote, bestNote.kind === 'chord', true, bestDeltaMs);
+      }
+    }
+  }
+
   private getJudgedSongTime(): number {
-    return this.songTime + this.calibrationMs / 1000;
+    const micOffsetSec = this.settings.controlMode === 'mic' ? this.micLatencyMs / 1000 : 0;
+    return this.songTime + this.calibrationMs / 1000 + micOffsetSec;
   }
 
   private evaluateTiming(deltaMs: number): { grade: TimingGrade; drift: TimingDrift; scoreScale: number } {
@@ -1506,7 +1692,11 @@ export class FretlineGame {
     if (this.phase !== 'playing' || this.finaleCoastTimer > 0) return;
 
     // In Slide (default) and Tap modes, Spacebar / the action button is 100% dedicated to OVERDRIVE!
-    if (this.settings.controlMode === 'slide' || this.settings.controlMode === 'tap') {
+    if (
+      this.settings.controlMode === 'slide' ||
+      this.settings.controlMode === 'tap' ||
+      this.settings.controlMode === 'mic'
+    ) {
       this.activateOverdrive();
       return;
     }
@@ -2296,7 +2486,9 @@ export class FretlineGame {
               ? slideAligned
               : this.settings.controlMode === 'tap'
                 ? this.lanesDown[note.lane]
-                : this.spaceHeld && this.targetLane === note.lane;
+                : this.settings.controlMode === 'mic'
+                  ? this.mic.getCurrentSustainLane() === note.lane || this.micActiveLane === note.lane
+                  : this.spaceHeld && this.targetLane === note.lane;
 
           if (note.holding) {
             if (!isHeldNow) {
@@ -2516,6 +2708,9 @@ export class FretlineGame {
       contextLost: this.contextLost,
       audioLoading: this.audioLoading,
       calibrationMs: this.calibrationMs,
+      micLatencyMs: this.micLatencyMs,
+      micStatus: this.micStatus,
+      micActiveLane: this.micActiveLane,
       colorblindMode: this.colorblindMode,
       settings: this.settings,
       dailyStreak: this.dailyStreak,
@@ -2738,6 +2933,7 @@ export class FretlineGame {
 
   public dispose(): void {
     this.disposed = true;
+    this.mic.stop();
     cancelAnimationFrame(this.rafId);
     const dom = this.renderer.domElement;
     window.removeEventListener('resize', this.handleResize);

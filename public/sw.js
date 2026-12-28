@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fretline-drift-v1.3.1';
+const CACHE_NAME = 'fretline-drift-v2.0.0';
 const APP_SHELL = [
   './',
   './index.html',

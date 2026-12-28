@@ -1,7 +1,7 @@
 import type { SongId, SongTrack } from './types';
 
 export const APP_CONFIG = {
-  version: '1.3.1',
+  version: '2.0.0',
   title: 'Fretline Drift',
   brandName: 'Sandy Music Lab',
   brandUrl: 'https://sandymusiclab.com',
@@ -76,3 +76,56 @@ export const SONG_TRACKS: Record<SongId, SongTrack> = {
 };
 
 export const SONG_ORDER: SongId[] = ['floor', 'threadbare', 'refuge', 'synth'];
+
+export const OPEN_GUITAR_STRINGS = [
+  { lane: 0, label: 'E', name: 'E2', hz: 82.41 },
+  { lane: 1, label: 'A', name: 'A2', hz: 110.0 },
+  { lane: 2, label: 'D', name: 'D3', hz: 146.83 },
+  { lane: 3, label: 'G', name: 'G3', hz: 196.0 },
+  { lane: 4, label: 'B', name: 'B3', hz: 246.94 },
+  { lane: 5, label: 'e', name: 'E4', hz: 329.63 },
+] as const;
+
+export interface FunnelOffer {
+  id: string;
+  eyebrow: string;
+  title: string;
+  description: string;
+  cta: string;
+  url: string;
+}
+
+export const FUNNEL_OFFERS: Record<'tuner' | 'chords' | 'campfire' | 'kit', FunnelOffer> = {
+  tuner: {
+    id: 'guitar_tuner',
+    eyebrow: 'Sandy Music Lab · Free Tool',
+    title: 'Free Online Guitar Tuner',
+    description: 'Dial in all six strings in seconds right in your browser before your next run.',
+    cta: 'Open Free Tuner ↗',
+    url: 'https://sandymusiclab.com/tools/guitar-tuner/',
+  },
+  chords: {
+    id: 'chord_chart_pack',
+    eyebrow: 'Sandy Music Lab · Free PDF',
+    title: 'Free 43-Chord Chart Pack',
+    description: 'Printable open, barre, and songwriting chord voicings for daily practice.',
+    cta: 'Get Free Pack ↗',
+    url: 'https://sandymusiclab.com/free-downloads/',
+  },
+  campfire: {
+    id: 'campfire_songbook',
+    eyebrow: 'Sandy Music Lab · $7 Digital Book',
+    title: 'Campfire Songbook',
+    description: 'Easy-to-play acoustic arrangements with clear chord diagrams and strumming patterns.',
+    cta: 'See Songbook ↗',
+    url: 'https://payhip.com/b/tTLNu',
+  },
+  kit: {
+    id: 'songwriting_kit',
+    eyebrow: 'Sandy Music Lab · $29 Kit',
+    title: 'Beginner Acoustic Guitar & Songwriting Kit',
+    description: 'Step-by-step acoustic guitar lessons, chord frameworks, and songwriting templates.',
+    cta: 'Explore the Kit ↗',
+    url: 'https://payhip.com/b/DZgvL',
+  },
+};
