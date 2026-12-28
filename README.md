@@ -1,8 +1,16 @@
 # Fretline Drift
 
+**[▶ Play: https://sandymusiclab.com/fretline-drift/](https://sandymusiclab.com/fretline-drift/)**
+
+[![License](https://img.shields.io/github/license/davidsandyofficial/fretline-drift)](LICENSE) [![Live demo](https://img.shields.io/badge/demo-play%20live-brightgreen)](https://sandymusiclab.com/fretline-drift/)
+
+Part of [Sandy Music Lab](https://sandymusiclab.com/).
+
 A free, open-source 3D harmonic highway music runner built for [Sandy Music Lab](https://sandymusiclab.com) (`sandymusiclab.com`) and open-sourced by [David Sandy on GitHub](https://github.com/davidsandyofficial).
 
 Surf a luminous guitar-pick craft along a floating 6-string harmonic highway suspended over a twilight synth canyon—with **100% live procedural Web Audio synthesis**, **custom GLSL shaders**, **Rapier WASM physics**, and built-in **WordPress `?embed=1` iframe support**.
+
+![Fretline Drift screenshot](docs/screenshot.jpg)
 
 ## Highlights
 
@@ -16,13 +24,13 @@ Surf a luminous guitar-pick craft along a floating 6-string harmonic highway sus
 
 ## Repository Link Configuration
 
-Update the single `githubUrl` constant in [`src/config.ts`](src/config.ts) once you push to your exact repository URL:
+The `githubUrl` constant in [`src/config.ts`](src/config.ts) points to [davidsandyofficial/fretline-drift](https://github.com/davidsandyofficial/fretline-drift). Change it if you deploy your own fork:
 
 ```ts
 export const APP_CONFIG = {
   // ...
   brandUrl: 'https://sandymusiclab.com',
-  githubUrl: 'https://github.com/davidsandyofficial', // <-- swap with exact repo URL
+  githubUrl: 'https://github.com/davidsandyofficial/fretline-drift',
 };
 ```
 
@@ -49,9 +57,13 @@ npm run build
 npm run preview
 ```
 
-## Free Deployment to Cloudflare Pages
+## Deployment
 
-1. Push this repository to GitHub (e.g., `https://github.com/davidsandyofficial/fretline-drift`).
+The live game is at [sandymusiclab.com/fretline-drift](https://sandymusiclab.com/fretline-drift/). The included [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) builds the game and deploys it to WPX when changes are pushed to `main`.
+
+### Optional: Deploy your own copy to Cloudflare Pages
+
+1. Fork or use [davidsandyofficial/fretline-drift](https://github.com/davidsandyofficial/fretline-drift) on GitHub.
 2. Sign in to the [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Workers & Pages** → **Create** → **Pages** → **Connect to Git**.
 3. Select the repository and configure:
    - **Framework preset**: `Vite`
@@ -62,11 +74,11 @@ npm run preview
 
 ## WordPress Embedding (`?embed=1`)
 
-Use the one-click **Embed** button in the standalone top bar, or paste this snippet into a WordPress **Custom HTML** block (replace the `src` URL with your deployed Cloudflare Pages URL):
+Use the one-click **Embed** button in the standalone top bar, or paste this snippet into a WordPress **Custom HTML** block (replace the `src` URL if you deploy your own copy):
 
 ```html
 <iframe
-  src="https://drift.sandymusiclab.com/?embed=1"
+  src="https://sandymusiclab.com/fretline-drift/?embed=1"
   title="Fretline Drift — Sandy Music Lab"
   style="width:100%;height:620px;border:0;border-radius:12px;overflow:hidden;background:#090d16;"
   allow="autoplay; fullscreen"
@@ -77,3 +89,8 @@ Use the one-click **Embed** button in the standalone top bar, or paste this snip
 ## License
 
 MIT — Free and open source. Created for [Sandy Music Lab](https://sandymusiclab.com).
+
+## More from David Sandy
+
+- [Sandy Music Lab](https://sandymusiclab.com/): guitar lessons, music resources and free tools
+- [David Sandy Official](https://davidsandyofficial.com/): free browser games and business tools
