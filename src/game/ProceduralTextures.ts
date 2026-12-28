@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import type { MusicalMode } from '../types';
+import { BIOME_PALETTES, OVERDRIVE_PALETTE, type BiomePalette } from './BiomePalettes';
 
 export interface ProceduralTextureSet {
   deckAlbedo: THREE.CanvasTexture;
@@ -10,6 +12,7 @@ export interface ProceduralTextureSet {
   stringNormal: THREE.CanvasTexture;
   softDotTex: THREE.CanvasTexture;
   envMap: THREE.Texture;
+  biomeEnvMaps: Record<MusicalMode | 'Overdrive', THREE.Texture>;
   dispose: () => void;
 }
 
@@ -229,43 +232,57 @@ export function createProceduralTextures(renderer: THREE.WebGLRenderer): Procedu
   dCtx.fillRect(0, 0, 32, 32);
   const softDotTex = new THREE.CanvasTexture(dotCanvas);
 
-  // Neutral-warm twilight HDRI equirectangular environment map
-  const envCanvas = document.createElement('canvas');
-  envCanvas.width = 512;
-  envCanvas.height = 256;
-  const eCtx = envCanvas.getContext('2d')!;
-  const grad = eCtx.createLinearGradient(0, 0, 0, 256);
-  grad.addColorStop(0.0, '#0c1328');
-  grad.addColorStop(0.28, '#281e42');
-  grad.addColorStop(0.46, '#c7643b');
-  grad.addColorStop(0.51, '#ffd085');
-  grad.addColorStop(0.58, '#2b1e34');
-  grad.addColorStop(1.0, '#090d16');
-  eCtx.fillStyle = grad;
-  eCtx.fillRect(0, 0, 512, 256);
-
-  const sunGlow = eCtx.createRadialGradient(256, 126, 4, 256, 126, 68);
-  sunGlow.addColorStop(0.0, 'rgba(255, 244, 214, 1.0)');
-  sunGlow.addColorStop(0.25, 'rgba(255, 178, 102, 0.85)');
-  sunGlow.addColorStop(1.0, 'rgba(255, 120, 64, 0.0)');
-  eCtx.fillStyle = sunGlow;
-  eCtx.fillRect(160, 48, 192, 160);
-
-  const rimGlow = eCtx.createRadialGradient(90, 96, 6, 90, 96, 95);
-  rimGlow.addColorStop(0.0, 'rgba(56, 217, 192, 0.45)');
-  rimGlow.addColorStop(1.0, 'rgba(56, 217, 192, 0.0)');
-  eCtx.fillStyle = rimGlow;
-  eCtx.fillRect(0, 0, 200, 190);
-
-  const equirect = new THREE.CanvasTexture(envCanvas);
-  equirect.mapping = THREE.EquirectangularReflectionMapping;
-  equirect.colorSpace = THREE.SRGBColorSpace;
-
+  // Per-biome procedural PMREM equirectangular environment maps (Major, Minor, Dorian, Overdrive)
   const pmrem = new THREE.PMREMGenerator(renderer);
   pmrem.compileEquirectangularShader();
-  const envMap = pmrem.fromEquirectangular(equirect).texture;
-  equirect.dispose();
+
+  const buildBiomeEnv = (pal: BiomePalette): THREE.Texture => {
+    const envCanvas = document.createElement('canvas');
+    envCanvas.width = 256;
+    envCanvas.height = 128;
+    const eCtx = envCanvas.getContext('2d')!;
+    const grad = eCtx.createLinearGradient(0, 0, 0, 128);
+    grad.addColorStop(0.0, '#' + pal.zenith.getHexString());
+    grad.addColorStop(0.30, '#' + pal.midSky.getHexString());
+    grad.addColorStop(0.47, '#' + pal.horizon.getHexString());
+    grad.addColorStop(0.52, '#' + pal.sunCore.getHexString());
+    grad.addColorStop(0.60, '#' + pal.rockLight.getHexString());
+    grad.addColorStop(1.0, '#' + pal.basinMist.getHexString());
+    eCtx.fillStyle = grad;
+    eCtx.fillRect(0, 0, 256, 128);
+
+    const sunHex = pal.sunCore;
+    const sunGlow = eCtx.createRadialGradient(128, 63, 2, 128, 63, 36);
+    sunGlow.addColorStop(0.0, `rgba(${Math.round(sunHex.r * 255)}, ${Math.round(sunHex.g * 255)}, ${Math.round(sunHex.b * 255)}, 1.0)`);
+    sunGlow.addColorStop(0.35, `rgba(${Math.round(pal.horizon.r * 255)}, ${Math.round(pal.horizon.g * 255)}, ${Math.round(pal.horizon.b * 255)}, 0.72)`);
+    sunGlow.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
+    eCtx.fillStyle = sunGlow;
+    eCtx.fillRect(80, 24, 96, 80);
+
+    const aur = pal.aurora;
+    const rimGlow = eCtx.createRadialGradient(45, 48, 3, 45, 48, 48);
+    rimGlow.addColorStop(0.0, `rgba(${Math.round(aur.r * 255)}, ${Math.round(aur.g * 255)}, ${Math.round(aur.b * 255)}, 0.55)`);
+    rimGlow.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
+    eCtx.fillStyle = rimGlow;
+    eCtx.fillRect(0, 0, 100, 96);
+
+    const equirect = new THREE.CanvasTexture(envCanvas);
+    equirect.mapping = THREE.EquirectangularReflectionMapping;
+    equirect.colorSpace = THREE.SRGBColorSpace;
+    const env = pmrem.fromEquirectangular(equirect).texture;
+    equirect.dispose();
+    return env;
+  };
+
+  const biomeEnvMaps: Record<MusicalMode | 'Overdrive', THREE.Texture> = {
+    Major: buildBiomeEnv(BIOME_PALETTES.Major),
+    Minor: buildBiomeEnv(BIOME_PALETTES.Minor),
+    Dorian: buildBiomeEnv(BIOME_PALETTES.Dorian),
+    Overdrive: buildBiomeEnv(OVERDRIVE_PALETTE),
+  };
   pmrem.dispose();
+
+  const envMap = biomeEnvMaps.Major;
 
   return {
     deckAlbedo,
@@ -277,6 +294,7 @@ export function createProceduralTextures(renderer: THREE.WebGLRenderer): Procedu
     stringNormal,
     softDotTex,
     envMap,
+    biomeEnvMaps,
     dispose: () => {
       deckAlbedo.dispose();
       deckNormal.dispose();
@@ -286,7 +304,10 @@ export function createProceduralTextures(renderer: THREE.WebGLRenderer): Procedu
       atlasTex.dispose();
       stringNormal.dispose();
       softDotTex.dispose();
-      envMap.dispose();
+      biomeEnvMaps.Major.dispose();
+      biomeEnvMaps.Minor.dispose();
+      biomeEnvMaps.Dorian.dispose();
+      biomeEnvMaps.Overdrive.dispose();
     },
   };
 }

@@ -350,40 +350,169 @@ export class AudioEngine {
     return pan;
   }
 
-  public triggerBeat(beatIndex: number, overdrive: boolean, section: SongSection = 'VERSE'): void {
+  public triggerBeat(beatIndex: number, overdrive: boolean, section: SongSection = 'VERSE', combo = 0): void {
     if (!this.ctx) return;
-    this.triggerBeatAt(this.ctx.currentTime, beatIndex, overdrive, section);
+    this.triggerBeatAt(this.ctx.currentTime, beatIndex, overdrive, section, combo);
   }
 
   public triggerBeatAt(
     when: number,
     beatIndex: number,
     overdrive: boolean,
-    section: SongSection = 'VERSE'
+    section: SongSection = 'VERSE',
+    combo = 0
   ): void {
     if (!this.ctx || !this.masterGain || this.muted) return;
     const now = Math.max(this.ctx.currentTime, when);
     const beatInBar = beatIndex % 4;
+    const isBreakdown = section === 'BRIDGE';
     const isBig = section === 'CHORUS' || section === 'FINALE' || overdrive;
 
+    // Adaptive vertical stem gates (drums+pad -> bass+hats -> rhythm chop -> lead)
+    const layer1On = !isBreakdown && (combo >= 8 || section === 'CHORUS' || section === 'FINALE' || section === 'VERSE');
+    const layer2On = !isBreakdown && (combo >= 18 || section === 'CHORUS' || section === 'FINALE');
+    const layer3On = overdrive || section === 'FINALE' || (!isBreakdown && combo >= 28);
+
+    // Layer 0: Pad + Kick (always on, breathing softly in INTRO & BRIDGE)
     if (beatInBar === 0) {
       this.chordIndex = Math.floor(beatIndex / 4);
       this.playPadChord(now, overdrive, section);
-      this.playBassNote(now, this.getCurrentChordRootDegree(), section === 'BRIDGE' ? 1.55 : 1.35, isBig);
-    } else if (beatInBar === 2 && section !== 'INTRO') {
+      this.playBassNote(now, this.getCurrentChordRootDegree(), isBreakdown ? 1.7 : 1.35, isBig);
+    } else if (beatInBar === 2 && layer1On && section !== 'INTRO') {
       this.playBassNote(now, this.getCurrentChordRootDegree(), 0.9, isBig);
     }
 
     const kickAmp =
-      section === 'INTRO' ? (beatInBar === 0 ? 0.34 : 0.22)
-      : section === 'BRIDGE' ? (beatInBar === 0 ? 0.42 : 0.28)
+      section === 'INTRO' ? (beatInBar === 0 ? 0.34 : 0.20)
+      : isBreakdown ? (beatInBar === 0 ? 0.38 : 0.18)
       : isBig ? (beatInBar === 0 ? 0.62 : 0.46)
       : (beatInBar === 0 ? 0.54 : 0.38);
     this.playKick(now, kickAmp);
 
     const eighthOffset = (60 / this.bpm) * 0.5;
-    const hatAmp = section === 'INTRO' ? 0.035 : isBig ? 0.09 : 0.055;
-    this.playSoftHat(now + eighthOffset, hatAmp);
+    if (layer1On) {
+      const hatAmp = section === 'INTRO' ? 0.032 : isBig ? 0.095 : 0.058;
+      this.playSoftHat(now + eighthOffset, hatAmp);
+      if (isBig || combo >= 16) {
+        this.playSoftHat(now, hatAmp * 0.55);
+      }
+    }
+
+    // Layer 2: Off-beat rhythm guitar chop
+    if (layer2On && (beatInBar === 1 || beatInBar === 3)) {
+      this.playRhythmChop(now + eighthOffset * 0.5, overdrive);
+    }
+
+    // Layer 3: Melodic lead accent in Overdrive / Finale / high streak
+    if (layer3On && (beatInBar === 0 || beatInBar === 2)) {
+      const leadDeg = this.getCurrentChordRootDegree() + (beatInBar === 0 ? 4 : 2);
+      this.playLeadAccent(now, leadDeg, overdrive);
+    }
+  }
+
+  private playRhythmChop(time: number, bright: boolean): void {
+    if (!this.ctx || !this.masterGain) return;
+    const rootDeg = this.getCurrentChordRootDegree();
+    const notes = [0, 2, 4];
+    for (const n of notes) {
+      const osc = this.ctx.createOscillator();
+      const filter = this.ctx.createBiquadFilter();
+      const gain = this.ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(midiToFreq(this.getScaleMidi(rootDeg + n, 0)), time);
+      filter.type = 'bandpass';
+      filter.frequency.value = bright ? 1650 : 1200;
+      filter.Q.value = 1.6;
+      gain.gain.setValueAtTime(0.001, time);
+      gain.gain.linearRampToValueAtTime(0.042, time + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.001, time + 0.11);
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.masterGain);
+      if (this.delayNode) gain.connect(this.delayNode);
+      osc.start(time);
+      osc.stop(time + 0.12);
+    }
+  }
+
+  private playLeadAccent(time: number, degree: number, overdrive: boolean): void {
+    if (!this.ctx || !this.masterGain) return;
+    const freq = midiToFreq(this.getScaleMidi(degree, 1));
+    const osc = this.ctx.createOscillator();
+    const filter = this.ctx.createBiquadFilter();
+    const gain = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(freq, time);
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(overdrive ? 3600 : 2400, time);
+    filter.frequency.exponentialRampToValueAtTime(800, time + 0.36);
+    gain.gain.setValueAtTime(0.001, time);
+    gain.gain.linearRampToValueAtTime(overdrive ? 0.11 : 0.075, time + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001, time + 0.38);
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.masterGain);
+    if (this.reverbNode) gain.connect(this.reverbNode);
+    osc.start(time);
+    osc.stop(time + 0.4);
+  }
+
+  /**
+   * Guitar Hero-style hit accent for real songs:
+   * brief musical volume pop on the backing track + crisp subtle guitar harmonic pluck.
+   */
+  public accentTrackHit(lane: number, isPerfect: boolean, overdrive: boolean): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    if (this.trackGain && this.trackPlaying) {
+      const base = 0.84;
+      const peak = isPerfect ? 0.98 : 0.92;
+      this.trackGain.gain.cancelScheduledValues(now);
+      this.trackGain.gain.setValueAtTime(Math.max(0.76, this.trackGain.gain.value), now);
+      this.trackGain.gain.linearRampToValueAtTime(peak, now + 0.014);
+      this.trackGain.gain.setTargetAtTime(base, now + 0.04, 0.055);
+    }
+
+    // Subtle crisp harmonic pluck layered lightly over the real song
+    const laneIntervals = [0, 2, 4, 5, 7, 9];
+    const idx = Math.max(0, Math.min(5, lane));
+    const freq = midiToFreq(this.getScaleMidi(laneIntervals[idx], isPerfect ? 1 : 0));
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(freq, now);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(isPerfect || overdrive ? 0.095 : 0.065, now + 0.006);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    osc.connect(gain);
+    const pan = this.makePan(idx);
+    if (pan) {
+      gain.connect(pan);
+      pan.connect(this.masterGain);
+    } else {
+      gain.connect(this.masterGain);
+    }
+    osc.start(now);
+    osc.stop(now + 0.17);
+  }
+
+  /**
+   * Guitar Hero-style miss feedback:
+   * subtle muted-string thud + brief track volume ducking (~0.72x for ~160ms, smoothly recovering).
+   */
+  public duckTrackMiss(): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    if (this.trackGain && this.trackPlaying) {
+      const base = 0.84;
+      const ducked = base * 0.72; // ~0.605
+      this.trackGain.gain.cancelScheduledValues(now);
+      this.trackGain.gain.setValueAtTime(this.trackGain.gain.value, now);
+      this.trackGain.gain.linearRampToValueAtTime(ducked, now + 0.018);
+      this.trackGain.gain.setValueAtTime(ducked, now + 0.15);
+      this.trackGain.gain.setTargetAtTime(base, now + 0.16, 0.055);
+    }
+    this.playMissThud();
   }
 
   private playKick(time: number, amp: number): void {

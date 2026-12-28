@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.3.0] - 2026-12-27
+
+### Added
+- **Real Song-Synced Guitar Hero Note Charts (`public/charts/*.json`):** Analyzed *Floor* (126 BPM, 468 notes / 112 hold rails), *Threadbare* (101 BPM, 315 notes / 51 hold rails), and *You Are My Refuge* (75 BPM, 426 notes / 99 hold rails) via STFT spectral-flux onset, beat-grid alignment, sub-band spectral lane mapping, and RMS sustain detection.
+- **Tap-on-the-Beat Guitar Hero Controls & Mode Toggles:** 4-Lane default mode with big thumb-friendly touch tap zones (`A S D F` / `J K L ;`), 6-String Guitar Mode toggle (`1-6` / `E-A-D-G-B-e`), and optional Classic Strum Mode (`Arrows` + `Space`).
+- **Guitar Hero Audio Feedback:** Clean musical accent & harmonic pluck pop on hits; subtle muted-string thud + brief track volume ducking (~0.72x for ~160ms) on misses and wrong-lane taps.
+- **Unmistakable Long Notes (Hold Rails) & Explicit Spacebar UX:** Glowing dual-layer 3D ribbon tails + end caps, pulsing `HOLD` / `HOLDING +15` badge, continuous spark beam & ticking bonus points while held, 3-line visual control legend on Start & Pause screens, and labeled `[SPACE] OVERDRIVE` / `[SPACE] STRUM` HUD button.
+- **Phase 2 Graphics & Diegetic UI:** Fixed curved-world mismatch (unified flat plane across deck, strings, notes, hold ribbons, hit-bar, pick, canyon & lake), restored WebGL2 MSAA (`samples: 4` desktop / `2` mobile) on offscreen bloom render target, added per-biome PMREM environment reflections & biome-matched fog, Fresnel rim lighting on notes & pick, stronger plucked string vibration, stark high-contrast Minor biome palette, diegetic combo/Overdrive energy on fretboard & strings, and adaptive vertical stems + tension-and-release phrasing for Synth Jam.
+- **Wordle-Style Spoiler-Free Share Card & Daily Streak:** 12–16 block emoji run-summary strip on the Scorecard and copied challenge links, plus persisted local Daily Streak counter with 1 automatic Streak Freeze.
+
+### Changed
+- Bumped service worker cache name to `fretline-drift-v1.3.0` (cleans older caches on activate).
+
 All notable changes to Fretline Drift are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),

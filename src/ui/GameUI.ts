@@ -3,7 +3,10 @@ import { APP_CONFIG, SONG_ORDER, SONG_TRACKS } from '../config';
 import { FretlineGame } from '../game/FretlineGame';
 import type {
   BpmTier,
+  ControlMode,
+  DailyStreakState,
   HudSnapshot,
+  LaneMode,
   MusicalKey,
   MusicalMode,
   QualityTier,
@@ -71,6 +74,12 @@ export class GameUI {
   private overdriveFillEl!: HTMLElement;
   private strumBtn!: HTMLButtonElement;
   private lanePills: HTMLElement[] = [];
+  private tapZoneBtns: HTMLButtonElement[] = [];
+  private tapZonesRowEl!: HTMLElement;
+  private holdBadgeEl!: HTMLElement;
+  private menuStreakEl!: HTMLElement;
+  private scStreakEl!: HTMLElement;
+  private scEmojiStripEl!: HTMLElement;
   private muteBtn!: HTMLButtonElement;
   private toastEl!: HTMLElement;
 
@@ -106,6 +115,55 @@ export class GameUI {
 
     this.bindEvents(initial);
     this.setupInstallPrompt();
+  }
+
+  private buildControlLegendMarkup(): string {
+    return `
+      <div class="sml-game-legend" role="note" aria-label="Controls guide">
+        <div class="sml-game-legend-row">
+          <span class="sml-game-legend-tag">TAP</span>
+          <span>Lane as notes cross the hit bar (<kbd class="sml-game-kbd">A S D F</kbd> / <kbd class="sml-game-kbd">1-6</kbd> or tap lanes)</span>
+        </div>
+        <div class="sml-game-legend-row">
+          <span class="sml-game-legend-tag sml-game-legend-hold">HOLD</span>
+          <span>Key or lane through glowing ribbon tails for long notes</span>
+        </div>
+        <div class="sml-game-legend-row">
+          <span class="sml-game-legend-tag sml-game-legend-space">SPACE</span>
+          <span><strong>OVERDRIVE</strong> boost when meter is full (or <strong>STRUM</strong> in Classic mode)</span>
+        </div>
+      </div>
+    `;
+  }
+
+  private buildModeTogglesMarkup(idSuffix: string): string {
+    return `
+      <div class="sml-game-mode-toggles">
+        <div class="sml-game-field">
+          <label class="sml-game-label" for="sml-lanes-${idSuffix}">Lanes</label>
+          <select id="sml-lanes-${idSuffix}" class="sml-game-select" data-ref="select-lane-mode">
+            <option value="4lane" selected>4-Lane (Default · Mobile Friendly)</option>
+            <option value="6string">6-String Guitar (E-A-D-G-B-e)</option>
+          </select>
+        </div>
+        <div class="sml-game-field">
+          <label class="sml-game-label" for="sml-ctrl-${idSuffix}">Controls</label>
+          <select id="sml-ctrl-${idSuffix}" class="sml-game-select" data-ref="select-control-mode">
+            <option value="tap" selected>Tap Lanes (Guitar Hero)</option>
+            <option value="classic">Classic Strum (Arrows + Space)</option>
+          </select>
+        </div>
+      </div>
+    `;
+  }
+
+  private formatStreakText(st: DailyStreakState): string {
+    const freezeText = st.freezeAvailable ? '❄️ 1 Freeze Ready' : '❄️ Freeze Used';
+    if (st.streak <= 0) {
+      return `🔥 Start your Daily Streak · ${freezeText}`;
+    }
+    const dayWord = st.streak === 1 ? 'day' : 'days';
+    return `🔥 ${st.streak}-${dayWord} streak (Best ${st.bestStreak}) · ${freezeText}`;
   }
 
   private buildCalibrationMarkup(idSuffix: string): string {
@@ -223,26 +281,49 @@ export class GameUI {
 
         <div class="sml-game-banner" data-ref="banner" data-show="false"></div>
         <div class="sml-game-timing" data-ref="timing" data-show="false" data-grade="PERFECT">PERFECT</div>
+        <div class="sml-game-hold-badge" data-ref="hold-badge" data-show="false" data-active="false">HOLD</div>
 
         <div class="sml-game-bottom-hud">
-          <div class="sml-game-lanes-row">${lanePillsHtml}</div>
-          <div class="sml-game-overdrive-wrap">
-            <div class="sml-game-overdrive-fill" data-ref="overdrive"></div>
+          <div class="sml-game-overdrive-bar-row">
+            <div class="sml-game-overdrive-wrap">
+              <div class="sml-game-overdrive-fill" data-ref="overdrive"></div>
+            </div>
+            <button type="button" class="sml-game-strum-btn" data-action="strum" data-ready="false">
+              [SPACE] OVERDRIVE
+            </button>
           </div>
-          <button type="button" class="sml-game-strum-btn" data-action="strum" data-ready="false">
-            STRUM
-          </button>
+          <div class="sml-game-tap-zones" data-ref="tap-zones" data-lanes="4" role="group" aria-label="Guitar lane tap zones">
+            ${[0, 1, 2, 3, 4, 5]
+              .map(
+                (idx) => `
+                  <button
+                    type="button"
+                    class="sml-game-tap-zone"
+                    data-tap-lane="${idx}"
+                    data-pressed="false"
+                    data-active="false"
+                    aria-label="Tap lane ${idx + 1}"
+                  >
+                    <span class="sml-game-tap-key">${APP_CONFIG.laneLabels6[idx]}</span>
+                    <span class="sml-game-tap-sub">${APP_CONFIG.laneKeys6[idx]}</span>
+                  </button>
+                `
+              )
+              .join('')}
+          </div>
+          <div class="sml-game-lanes-row" aria-hidden="true">${lanePillsHtml}</div>
         </div>
       </div>
 
       <div class="sml-game-overlay" data-overlay="menu" data-hidden="false">
         <div class="sml-game-panel">
           <div>
-            <p class="sml-game-kicker">6-String Harmonic Runner</p>
+            <p class="sml-game-kicker">Guitar Hero Rhythm Highway</p>
             <h2 class="sml-game-title">${APP_CONFIG.title}</h2>
             <p class="sml-game-subtitle">
-              Play along to original guitar tracks by David Sandy or live Web Audio synthesis.
+              Tap &amp; hold along to original guitar tracks by David Sandy or live Web Audio synthesis.
             </p>
+            <div class="sml-game-streak-pill" data-ref="menu-streak">🔥 Start your Daily Streak · ❄️ 1 Freeze Ready</div>
           </div>
 
           <div class="sml-game-song-section">
@@ -319,11 +400,8 @@ export class GameUI {
             </div>
           </details>
 
-          <div class="sml-game-controls-hint">
-            <span><span class="sml-game-kbd">←</span><span class="sml-game-kbd">→</span> or <span class="sml-game-kbd">1-6</span> Strings</span>
-            <span><span class="sml-game-kbd">Space</span> Strum / OD</span>
-            <span>Touch drag on mobile</span>
-          </div>
+          ${this.buildModeTogglesMarkup('menu')}
+          ${this.buildControlLegendMarkup()}
         </div>
       </div>
 
@@ -333,6 +411,8 @@ export class GameUI {
             <p class="sml-game-kicker">Session Paused</p>
             <h2 class="sml-game-title">Hold the Fret</h2>
           </div>
+          ${this.buildControlLegendMarkup()}
+          ${this.buildModeTogglesMarkup('pause')}
           ${this.buildCalibrationMarkup('pause')}
           <label class="sml-game-toggle-row">
             <input type="checkbox" data-ref="colorblind-mode" />
@@ -395,6 +475,11 @@ export class GameUI {
             <div><span class="sml-game-stat-label">Great</span> <strong data-ref="sc-great">0</strong></div>
             <div><span class="sml-game-stat-label">Good</span> <strong data-ref="sc-good">0</strong></div>
             <div><span class="sml-game-stat-label">Miss</span> <strong data-ref="sc-miss">0</strong></div>
+          </div>
+
+          <div class="sml-game-share-card" aria-label="Spoiler-free run summary">
+            <div class="sml-game-emoji-strip" data-ref="sc-emoji-strip">🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩</div>
+            <div class="sml-game-streak-pill" data-ref="sc-streak">🔥 1-day streak · ❄️ 1 Freeze Ready</div>
           </div>
 
           <div class="sml-game-btn-row">
@@ -471,6 +556,12 @@ export class GameUI {
     this.overdriveFillEl = this.root.querySelector('[data-ref="overdrive"]')!;
     this.strumBtn = this.root.querySelector('[data-action="strum"]')!;
     this.lanePills = Array.from(this.root.querySelectorAll('.sml-game-lane-pill'));
+    this.tapZonesRowEl = this.root.querySelector('[data-ref="tap-zones"]')!;
+    this.tapZoneBtns = Array.from(this.root.querySelectorAll<HTMLButtonElement>('.sml-game-tap-zone'));
+    this.holdBadgeEl = this.root.querySelector('[data-ref="hold-badge"]')!;
+    this.menuStreakEl = this.root.querySelector('[data-ref="menu-streak"]')!;
+    this.scStreakEl = this.root.querySelector('[data-ref="sc-streak"]')!;
+    this.scEmojiStripEl = this.root.querySelector('[data-ref="sc-emoji-strip"]')!;
     this.muteBtn = this.root.querySelector('[data-action="mute"]')!;
     this.installBtn = this.root.querySelector('[data-action="install"]')!;
     this.toastEl = this.root.querySelector('.sml-game-toast')!;
@@ -519,6 +610,8 @@ export class GameUI {
     const rmToggles = Array.from(this.root.querySelectorAll<HTMLInputElement>('[data-ref="reduced-motion"]'));
     const calSliders = Array.from(this.root.querySelectorAll<HTMLInputElement>('[data-ref="cal-slider"]'));
     const calVals = Array.from(this.root.querySelectorAll<HTMLElement>('[data-ref="cal-val"]'));
+    const laneModeSels = Array.from(this.root.querySelectorAll<HTMLSelectElement>('[data-ref="select-lane-mode"]'));
+    const ctrlModeSels = Array.from(this.root.querySelectorAll<HTMLSelectElement>('[data-ref="select-control-mode"]'));
 
     const defaultQuality: QualityTier = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent)
       ? 'balanced'
@@ -606,6 +699,47 @@ export class GameUI {
     bpmSel.addEventListener('change', () => syncSettings(bpmSel));
     qualSels.forEach((s) => s.addEventListener('change', () => syncSettings(s)));
     dailyToggles.forEach((t) => t.addEventListener('change', () => syncSettings(t)));
+
+    laneModeSels.forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const next = sel.value as LaneMode;
+        laneModeSels.forEach((o) => (o.value = next));
+        this.game.setLaneMode(next);
+        this.announce(next === '4lane' ? 'Switched to 4-lane mode' : 'Switched to 6-string guitar mode');
+      });
+    });
+
+    ctrlModeSels.forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const next = sel.value as ControlMode;
+        ctrlModeSels.forEach((o) => (o.value = next));
+        this.game.setControlMode(next);
+        this.announce(next === 'tap' ? 'Tap-on-the-beat controls active' : 'Classic Strum controls active');
+      });
+    });
+
+    // Multi-touch thumb-friendly lane tap zones (supports tap & hold!)
+    this.tapZoneBtns.forEach((btn) => {
+      const idx = Number(btn.dataset.tapLane ?? '0');
+      const onDown = (e: PointerEvent) => {
+        e.preventDefault();
+        e.stopPropagation();
+        try {
+          btn.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore if synthetic event
+        }
+        this.game.pressLane(idx);
+      };
+      const onUp = (e: PointerEvent) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.game.releaseLane(idx);
+      };
+      btn.addEventListener('pointerdown', onDown);
+      btn.addEventListener('pointerup', onUp);
+      btn.addEventListener('pointercancel', onUp);
+    });
 
     cbToggles.forEach((t) => {
       t.addEventListener('change', () => {
@@ -856,20 +990,63 @@ export class GameUI {
     this.overdriveFillEl.style.width = `${Math.round(snap.overdriveCharge * 100)}%`;
 
     const odReady = snap.overdriveCharge >= 1.0 && !snap.overdriveActive;
+    const odPct = Math.round(snap.overdriveCharge * 100);
     this.strumBtn.dataset.ready = odReady || snap.overdriveActive ? 'true' : 'false';
-    this.strumBtn.textContent = snap.overdriveActive
-      ? 'OVERDRIVE'
-      : odReady
-        ? 'OVERDRIVE [SPACE]'
-        : 'STRUM';
+    if (snap.settings.controlMode === 'classic') {
+      this.strumBtn.textContent = snap.overdriveActive
+        ? 'OVERDRIVE ACTIVE'
+        : odReady
+          ? '[SPACE] OVERDRIVE!'
+          : '[SPACE] STRUM';
+    } else {
+      this.strumBtn.textContent = snap.overdriveActive
+        ? 'OVERDRIVE ACTIVE!'
+        : odReady
+          ? '[SPACE] OVERDRIVE!'
+          : `[SPACE] OVERDRIVE (${odPct}%)`;
+    }
+
+    // Hold Rail indicator badge
+    const holding = snap.activeHoldLane !== null;
+    this.holdBadgeEl.dataset.show = snap.phase === 'playing' && (holding || snap.approachingHold) ? 'true' : 'false';
+    this.holdBadgeEl.dataset.active = holding ? 'true' : 'false';
+    this.holdBadgeEl.textContent = holding ? 'HOLDING +15 ⚡' : 'HOLD LONG NOTE';
+
+    // Sync tap zones & lane pills to 4-lane or 6-string mode
+    const laneCount = snap.laneCount;
+    this.tapZonesRowEl.dataset.lanes = String(laneCount);
+    this.tapZoneBtns.forEach((btn, i) => {
+      const visible = i < laneCount;
+      btn.style.display = visible ? '' : 'none';
+      if (!visible) return;
+      const isDown = Boolean(snap.activeLanesDown[i]);
+      const isHold = snap.activeHoldLane === i;
+      btn.dataset.pressed = isDown ? 'true' : 'false';
+      btn.dataset.active = i === snap.activeLane ? 'true' : 'false';
+      btn.dataset.holding = isHold ? 'true' : 'false';
+      const keyEl = btn.querySelector('.sml-game-tap-key');
+      const subEl = btn.querySelector('.sml-game-tap-sub');
+      if (laneCount === 4) {
+        const sym = snap.colorblindMode ? `${APP_CONFIG.colorblindLaneSymbols4[i]} ` : '';
+        if (keyEl) keyEl.textContent = `${sym}${APP_CONFIG.laneLabels4[i]}`;
+        if (subEl) subEl.textContent = isHold ? 'HOLD' : APP_CONFIG.laneNames4[i];
+      } else {
+        const sym = snap.colorblindMode ? `${APP_CONFIG.colorblindLaneSymbols[i]} ` : '';
+        if (keyEl) keyEl.textContent = `${sym}${APP_CONFIG.laneLabels6[i]}`;
+        if (subEl) subEl.textContent = isHold ? 'HOLD' : APP_CONFIG.laneKeys6[i];
+      }
+    });
 
     this.lanePills.forEach((pill, i) => {
+      pill.style.display = i < laneCount ? '' : 'none';
       pill.dataset.active = i === snap.activeLane ? 'true' : 'false';
-      const baseLbl = APP_CONFIG.laneLabels[i];
-      pill.textContent = snap.colorblindMode
-        ? `${APP_CONFIG.colorblindLaneSymbols[i]} ${baseLbl}`
-        : baseLbl;
+      const baseLbl = laneCount === 4 ? APP_CONFIG.laneLabels4[i] : APP_CONFIG.laneLabels6[i];
+      const cbSym = laneCount === 4 ? APP_CONFIG.colorblindLaneSymbols4[i] : APP_CONFIG.colorblindLaneSymbols[i];
+      pill.textContent = snap.colorblindMode ? `${cbSym} ${baseLbl}` : baseLbl;
     });
+
+    // Keep Daily Streak badge fresh on menu
+    this.menuStreakEl.textContent = this.formatStreakText(snap.dailyStreak);
   }
 
   private showScorecard(summary: RunSummary): void {
@@ -890,6 +1067,8 @@ export class GameUI {
     this.scGreatEl.textContent = String(summary.greatCount);
     this.scGoodEl.textContent = String(summary.goodCount);
     this.scMissEl.textContent = String(summary.misses);
+    this.scEmojiStripEl.textContent = summary.segmentEmojis;
+    this.scStreakEl.textContent = this.formatStreakText(summary.dailyStreak);
 
     if (track.spotifyUrl) {
       this.scSpotifyEl.href = track.spotifyUrl;
@@ -928,8 +1107,9 @@ export class GameUI {
     const track = SONG_TRACKS[s.song];
     const dailyTag = s.dailyChallenge ? ` [Daily ${s.dailyLabel}]` : '';
     const songTag = s.song === 'synth' ? `${s.key} ${s.mode} ${s.bpm} BPM` : `${track.title} (${s.bpm} BPM)`;
+    const streakTag = s.dailyStreak.streak > 0 ? ` · 🔥 ${s.dailyStreak.streak}d` : '';
     const challengeUrl = this.buildChallengeUrl(s);
-    return `${APP_CONFIG.title}${dailyTag} [${s.grade}] — ${s.score.toLocaleString()} pts | ${s.maxCombo} combo | ${s.accuracy}% acc (${s.perfectCount}P/${s.greatCount}Gr/${s.goodCount}G/${s.misses}M) · ${songTag}\nBeat my score: ${challengeUrl}`;
+    return `🎸 ${APP_CONFIG.title}${dailyTag} [${s.grade}] — ${s.score.toLocaleString()} pts | ${s.maxCombo} combo | ${s.accuracy}% acc${streakTag}\n${s.segmentEmojis}\n${songTag} · Beat my score: ${challengeUrl}`;
   }
 
   private async copyScoreSummary(): Promise<void> {

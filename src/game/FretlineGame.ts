@@ -10,13 +10,17 @@ import { SKY_FRAGMENT_SHADER, SKY_VERTEX_SHADER } from '../shaders/skyShader';
 import type {
   BannerFeedback,
   BpmTier,
+  ControlMode,
+  DailyStreakState,
   GamePhase,
   HudSnapshot,
+  LaneMode,
   MusicalKey,
   MusicalMode,
   QualityTier,
   RunSettings,
   RunSummary,
+  SongChartData,
   SongId,
   SongSection,
   TimingDrift,
@@ -26,11 +30,15 @@ import type {
 import { BIOME_PALETTES, OVERDRIVE_PALETTE } from './BiomePalettes';
 import {
   ChartGenerator,
+  foldLane,
   generateRandomSeed,
   getDailySeed,
   getSongSection,
   getTodayDailyLabel,
   isValidDateLabel,
+  loadSongChart,
+  readDailyStreak,
+  recordDailyPlay,
 } from './ChartGenerator';
 import { PhysicsShards } from './PhysicsShards';
 import { createProceduralTextures, type ProceduralTextureSet } from './ProceduralTextures';
@@ -66,11 +74,40 @@ const HIGHWAY_WIDTH = LANE_WIDTH * APP_CONFIG.laneCount; // 8.88
 const HIGHWAY_LENGTH = 150;
 const SPAWN_Z = -112;
 const HIT_Z = 0;
-const CURVE_Y = 0.00072;
+// Unified flat geometry (CURVE_Y = 0) so deck, strings, notes, hold ribbons, hit-bar, pick, canyon & lake align 100%
+const CURVE_Y = 0.0;
 const FINALE_COAST_SECONDS = 1.1;
 
-function laneToX(lane: number): number {
-  return (lane - (APP_CONFIG.laneCount - 1) / 2) * LANE_WIDTH;
+interface SegmentBucket {
+  perfect: number;
+  good: number;
+  miss: number;
+  overdrive: boolean;
+}
+
+function laneToX(lane: number, laneCount: number = APP_CONFIG.laneCount): number {
+  const spacing = HIGHWAY_WIDTH / laneCount;
+  return (lane - (laneCount - 1) / 2) * spacing;
+}
+
+/**
+ * Inject view-dependent Fresnel rim lighting into MeshStandardMaterial / MeshPhysicalMaterial
+ * so notes and the guitar pick pop cleanly from the fretboard at grazing angles.
+ */
+function applyFresnelRim(mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial, strength = 0.85): void {
+  mat.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <dithering_fragment>',
+      `
+      vec3 fresnelN = normalize(vNormal);
+      vec3 fresnelV = normalize(vViewPosition);
+      float fresnelTerm = pow(1.0 - max(dot(fresnelN, fresnelV), 0.0), 2.5);
+      gl_FragColor.rgb += (emissive + vec3(0.35, 0.45, 0.55)) * fresnelTerm * ${strength.toFixed(2)};
+      #include <dithering_fragment>
+      `
+    );
+  };
+  mat.customProgramCacheKey = () => `fresnel_${strength.toFixed(2)}`;
 }
 
 function computeGrade(accuracy: number, score: number, perfectRatio: number): 'S+' | 'S' | 'A' | 'B' | 'C' {
@@ -88,8 +125,6 @@ function pbKey(song: SongId, mode: MusicalMode, bpm: number, daily: boolean): st
 // Fixed-ms rhythm hit windows (independent of scroll speed, BPM, or Overdrive)
 const PERFECT_MS = 50;
 const GREAT_MS = 100;
-const PASSIVE_EARLY_MS = -75;
-const PASSIVE_LATE_MS = 115; // includes ~60ms coyote time for lane changes
 const STRUM_WINDOW_MS = 145;
 const MISS_AFTER_MS = 155;
 
@@ -198,11 +233,13 @@ export class FretlineGame {
   private phase: GamePhase = 'menu';
   private settings: RunSettings = {
     song: 'floor',
-    key: 'D',
-    mode: 'Major',
+    key: 'E',
+    mode: 'Minor',
     bpm: 118,
     quality: 'balanced',
     dailyChallenge: false,
+    laneMode: '4lane',
+    controlMode: 'tap',
   };
   private dailyLabel = getTodayDailyLabel();
   private customSeed: number | null = null;
@@ -211,6 +248,15 @@ export class FretlineGame {
   private audioLoading = false;
   private calibrationMs = 0;
   private colorblindMode = false;
+  private activeEnvKey: MusicalMode | 'Overdrive' = 'Major';
+  private activeSongChart: SongChartData | null = null;
+  private nextChartNoteIdx = 0;
+  private lanesDown = [false, false, false, false, false, false];
+  private spaceHeld = false;
+  private activeHoldLane: number | null = null;
+  private approachingHold = false;
+  private segmentBuckets: SegmentBucket[] = [];
+  private dailyStreak: DailyStreakState = readDailyStreak();
 
   // AudioContext master rhythm clock state
   private runStartAudioTime = 0;
@@ -323,6 +369,14 @@ export class FretlineGame {
         this.calibrationMs = Math.max(-150, Math.min(150, Math.round(savedCal)));
       }
       this.colorblindMode = localStorage.getItem('sml_fd_colorblind') === '1';
+      const savedLane = localStorage.getItem('sml_fd_lane_mode');
+      if (savedLane === '4lane' || savedLane === '6string') {
+        this.settings.laneMode = savedLane;
+      }
+      const savedCtrl = localStorage.getItem('sml_fd_control_mode');
+      if (savedCtrl === 'tap' || savedCtrl === 'classic') {
+        this.settings.controlMode = savedCtrl;
+      }
     } catch {
       // Ignore storage restrictions
     }
@@ -343,6 +397,7 @@ export class FretlineGame {
     this.setupPlanarLake();
     this.setupHighway();
     this.setupStrings();
+    this.syncLaneLayout();
     this.sceneryLod = new SceneryLOD(this.scene, this.textures.atlasTex);
     this.setupGuitarPick();
     this.setupSparks();
@@ -376,19 +431,21 @@ export class FretlineGame {
     this.bassNoteMat = new THREE.MeshStandardMaterial({
       color: pal.bassHex,
       emissive: pal.bassHex,
-      emissiveIntensity: 1.25,
+      emissiveIntensity: 1.35,
       metalness: 0.5,
       roughness: 0.16,
-      envMapIntensity: 1.4,
+      envMapIntensity: 1.45,
     });
+    applyFresnelRim(this.bassNoteMat, 0.9);
     this.trebleNoteMat = new THREE.MeshStandardMaterial({
       color: pal.trebleHex,
       emissive: pal.trebleHex,
-      emissiveIntensity: 1.25,
+      emissiveIntensity: 1.35,
       metalness: 0.5,
       roughness: 0.16,
-      envMapIntensity: 1.4,
+      envMapIntensity: 1.45,
     });
+    applyFresnelRim(this.trebleNoteMat, 0.9);
     this.sustainBassMat = new THREE.MeshBasicMaterial({
       color: pal.bassHex,
       transparent: true,
@@ -406,12 +463,13 @@ export class FretlineGame {
     this.chordBarMat = new THREE.MeshStandardMaterial({
       color: pal.haloHex,
       emissive: pal.bassHex,
-      emissiveIntensity: 1.45,
+      emissiveIntensity: 1.5,
       metalness: 0.55,
       roughness: 0.18,
       transparent: true,
       opacity: 0.94,
     });
+    applyFresnelRim(this.chordBarMat, 0.85);
     this.chordCurtainMat = new THREE.MeshBasicMaterial({
       color: pal.haloHex,
       transparent: true,
@@ -665,7 +723,10 @@ export class FretlineGame {
         uScroll: { value: 0 },
         uBeat: { value: 0 },
         uOverdrive: { value: 0 },
-        uActiveLane: { value: 2 },
+        uOverdriveCharge: { value: 0 },
+        uComboEnergy: { value: 0 },
+        uActiveLane: { value: 1 },
+        uLaneCount: { value: 4.0 },
         uCurveY: { value: CURVE_Y },
         uBassColor: { value: this.curBass.clone() },
         uTrebleColor: { value: this.curTreble.clone() },
@@ -736,6 +797,7 @@ export class FretlineGame {
       emissiveIntensity: 0.45,
       envMapIntensity: 1.65,
     });
+    applyFresnelRim(bodyMat, 0.78);
     const pickMesh = new THREE.Mesh(extrudeGeo, bodyMat);
     pickMesh.scale.set(1.12, 1, 1.15);
     pickMesh.castShadow = true;
@@ -964,17 +1026,109 @@ export class FretlineGame {
     }
   }
 
+  public getLaneCount(): number {
+    return this.settings.laneMode === '4lane' ? 4 : 6;
+  }
+
+  public getRunDuration(): number {
+    if (this.activeSongChart && this.activeSongChart.durationSec > 10) {
+      return this.activeSongChart.durationSec;
+    }
+    return APP_CONFIG.runDurationSeconds;
+  }
+
+  private syncLaneLayout(): void {
+    const count = this.getLaneCount();
+    for (let i = 0; i < this.stringMeshes.length; i++) {
+      const visible = i < count;
+      this.stringMeshes[i].visible = visible;
+      if (visible) {
+        this.stringMeshes[i].position.x = laneToX(i, count);
+      }
+    }
+    if (this.highwayMat) {
+      this.highwayMat.uniforms.uLaneCount.value = count;
+    }
+    this.targetLane = Math.max(0, Math.min(count - 1, this.targetLane));
+  }
+
+  public setLaneMode(laneMode: LaneMode): void {
+    if (this.settings.laneMode === laneMode) return;
+    this.settings = { ...this.settings, laneMode };
+    try {
+      localStorage.setItem('sml_fd_lane_mode', laneMode);
+    } catch {
+      // Ignore storage restrictions
+    }
+    this.syncLaneLayout();
+    this.emitHud();
+  }
+
+  public setControlMode(controlMode: ControlMode): void {
+    if (this.settings.controlMode === controlMode) return;
+    this.settings = { ...this.settings, controlMode };
+    try {
+      localStorage.setItem('sml_fd_control_mode', controlMode);
+    } catch {
+      // Ignore storage restrictions
+    }
+    this.emitHud();
+  }
+
+  private initSegments(): void {
+    const count = this.activeSongChart ? 16 : 12;
+    this.segmentBuckets = Array.from({ length: count }, () => ({
+      perfect: 0,
+      good: 0,
+      miss: 0,
+      overdrive: false,
+    }));
+  }
+
+  private recordSegment(outcome: 'perfect' | 'good' | 'miss'): void {
+    if (this.segmentBuckets.length === 0) return;
+    const dur = Math.max(1, this.getRunDuration());
+    const idx = Math.max(
+      0,
+      Math.min(this.segmentBuckets.length - 1, Math.floor((this.runTime / dur) * this.segmentBuckets.length))
+    );
+    const b = this.segmentBuckets[idx];
+    if (outcome === 'perfect') b.perfect++;
+    else if (outcome === 'good') b.good++;
+    else b.miss++;
+    if (this.overdriveActive) b.overdrive = true;
+  }
+
+  private buildSegmentEmojis(): string {
+    if (this.segmentBuckets.length === 0) return '🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩';
+    return this.segmentBuckets
+      .map((b) => {
+        const hits = b.perfect + b.good;
+        if (hits === 0 && b.miss === 0) return '⬛';
+        if (b.overdrive && b.miss === 0 && hits > 0) return '⚡';
+        if (b.miss === 0 && b.perfect >= b.good) return '🟩';
+        if (b.miss === 0) return '🟨';
+        if (hits >= b.miss) return '🟧';
+        return '🟥';
+      })
+      .join('');
+  }
+
   public setSettings(
     key: MusicalKey,
     mode: MusicalMode,
     bpm: BpmTier,
     quality?: QualityTier,
     dailyChallenge?: boolean,
-    song?: SongId
+    song?: SongId,
+    laneMode?: LaneMode,
+    controlMode?: ControlMode
   ): void {
     const nextQuality = quality ?? this.settings.quality;
     const qualityChanged = nextQuality !== this.settings.quality;
     const nextSong = song ?? this.settings.song;
+    const nextLaneMode = laneMode ?? this.settings.laneMode;
+    const nextControlMode = controlMode ?? this.settings.controlMode;
     this.settings = {
       song: nextSong,
       key,
@@ -982,7 +1136,10 @@ export class FretlineGame {
       bpm,
       quality: nextQuality,
       dailyChallenge: dailyChallenge ?? this.settings.dailyChallenge,
+      laneMode: nextLaneMode,
+      controlMode: nextControlMode,
     };
+    this.syncLaneLayout();
     this.audio.setSettings(key, mode, this.getActiveBpm());
     if (qualityChanged) {
       this.pipeline.setTier(nextQuality);
@@ -1075,15 +1232,21 @@ export class FretlineGame {
     this.audio.resetProgression();
 
     let useRealTrack = this.settings.song !== 'synth';
-    if (useRealTrack && !this.audio.hasSongLoaded(this.settings.song)) {
+    this.activeSongChart = null;
+    this.nextChartNoteIdx = 0;
+    if (useRealTrack) {
       this.audioLoading = true;
       this.emitHud();
-      const loaded = await this.audio.preloadSong(this.settings.song);
+      const [loadedAudio, loadedChart] = await Promise.all([
+        this.audio.hasSongLoaded(this.settings.song) ? Promise.resolve(true) : this.audio.preloadSong(this.settings.song),
+        loadSongChart(this.settings.song),
+      ]);
       this.audioLoading = false;
       if (this.disposed) return;
-      if (!loaded) {
+      if (!loadedAudio) {
         useRealTrack = false;
       }
+      this.activeSongChart = loadedChart;
     }
 
     if (this.settings.dailyChallenge) {
@@ -1126,7 +1289,13 @@ export class FretlineGame {
     this.kickPhase = 0;
     this.hitstopTimer = 0;
     this.trauma = 0;
-    this.targetLane = 2;
+    this.lanesDown = [false, false, false, false, false, false];
+    this.spaceHeld = false;
+    this.activeHoldLane = null;
+    this.approachingHold = false;
+    this.targetLane = Math.floor(this.getLaneCount() / 2) - 1;
+    this.syncLaneLayout();
+    this.initSegments();
 
     this.usingRealTrack = useRealTrack && this.audio.startTrack(this.settings.song, 0);
     this.runStartAudioTime = this.audio.getCurrentTime();
@@ -1195,8 +1364,9 @@ export class FretlineGame {
   }
 
   public moveLane(delta: number): void {
+    const count = this.getLaneCount();
     const prev = this.targetLane;
-    this.targetLane = Math.max(0, Math.min(APP_CONFIG.laneCount - 1, this.targetLane + delta));
+    this.targetLane = Math.max(0, Math.min(count - 1, this.targetLane + delta));
     if (prev !== this.targetLane) {
       this.stringEnergy[this.targetLane] = Math.max(this.stringEnergy[this.targetLane], 0.45);
       this.pickScalePulse = Math.max(this.pickScalePulse, 0.14);
@@ -1204,11 +1374,119 @@ export class FretlineGame {
   }
 
   public setLane(lane: number): void {
-    const clamped = Math.max(0, Math.min(APP_CONFIG.laneCount - 1, lane));
+    const count = this.getLaneCount();
+    const clamped = Math.max(0, Math.min(count - 1, lane));
     if (clamped !== this.targetLane) {
       this.targetLane = clamped;
       this.stringEnergy[clamped] = Math.max(this.stringEnergy[clamped], 0.42);
       this.pickScalePulse = Math.max(this.pickScalePulse, 0.12);
+    }
+  }
+
+  public activateOverdrive(): boolean {
+    if (this.phase !== 'playing' || this.finaleCoastTimer > 0) return false;
+    if (this.overdriveActive || this.overdriveCharge < 1.0) return false;
+    this.audio.unlock();
+    this.overdriveActive = true;
+    this.overdriveTimer = 8.0;
+    this.overdriveCharge = 1.0;
+    this.fovSurge = 13;
+    this.addTrauma(0.62);
+    if (!this.reducedMotion) this.hitstopTimer = 0.058;
+    this.audio.playChordStrum(true);
+    this.spawnPulseRing(0x38d9c0, 2.7);
+    this.flashImpact(this.currentX, 0x38d9c0, 12.0);
+    this.spawnPhraseArch();
+    this.showBanner('OVERDRIVE');
+    this.vibrate([30, 25, 45]);
+    const count = this.getLaneCount();
+    for (let i = 0; i < count; i++) this.stringEnergy[i] = 1.0;
+    this.tmpVec.set(this.currentX, 0.35, HIT_Z);
+    this.shards.spawnBurst(this.tmpVec, 0x38d9c0, 16, 1.4);
+    this.emitHud();
+    return true;
+  }
+
+  /**
+   * Guitar Hero active tap-on-the-beat lane press (keyboard or touch tap zone).
+   */
+  public pressLane(lane: number): void {
+    const count = this.getLaneCount();
+    const clamped = Math.max(0, Math.min(count - 1, lane));
+    this.lanesDown[clamped] = true;
+    this.setLane(clamped);
+    this.stringEnergy[clamped] = 1.0;
+    this.pickScalePulse = Math.max(this.pickScalePulse, 0.24);
+
+    if (this.phase !== 'playing' || this.finaleCoastTimer > 0) return;
+    if (this.settings.controlMode === 'classic') return; // Classic mode uses Space to strum
+
+    this.audio.unlock();
+    const judgedTime = this.getJudgedSongTime();
+
+    // Find closest unresolved note in this lane (or any chord) inside the hit window
+    let bestNote: NoteEntity | null = null;
+    let bestAbsMs = Infinity;
+    let bestDeltaMs = 0;
+
+    for (const note of this.notes) {
+      if (note.resolved || note.holding) continue;
+      if (note.kind === 'obstacle') continue;
+      const deltaMs = (judgedTime - note.targetTime) * 1000;
+      const absMs = Math.abs(deltaMs);
+      if (absMs > STRUM_WINDOW_MS) continue;
+      const laneMatch = note.kind === 'chord' || note.lane === clamped;
+      if (laneMatch && absMs < bestAbsMs) {
+        bestNote = note;
+        bestAbsMs = absMs;
+        bestDeltaMs = deltaMs;
+      }
+    }
+
+    if (bestNote) {
+      if (bestNote.kind === 'sustain') {
+        // Lock onto Long Note / Hold Rail!
+        bestNote.holding = true;
+        this.activeHoldLane = clamped;
+        const timing = this.evaluateTiming(bestDeltaMs);
+        this.recordTiming(timing.grade, timing.drift);
+        this.recordSegment(timing.grade === 'PERFECT' ? 'perfect' : 'good');
+        const prevCombo = this.combo;
+        this.hits++;
+        this.combo++;
+        if (this.combo > this.maxCombo) this.maxCombo = this.combo;
+        this.checkComboMilestone(prevCombo);
+        this.score += Math.round(110 * timing.scoreScale * this.getMultiplier());
+        if (!this.overdriveActive) {
+          this.overdriveCharge = Math.min(1, this.overdriveCharge + 0.055);
+        }
+        if (this.usingRealTrack) {
+          this.audio.accentTrackHit(clamped, timing.grade === 'PERFECT', this.overdriveActive);
+        } else {
+          this.audio.playGuitarPluck(clamped, this.combo, this.overdriveActive);
+        }
+        const pal = BIOME_PALETTES[this.settings.mode];
+        const col = clamped < count / 2 ? pal.bassHex : pal.trebleHex;
+        this.spawnPulseRing(col, 1.35);
+        this.flashImpact(laneToX(clamped, count), col, 5.2);
+        this.shards.spawnBurst(bestNote.mesh.position, col, 8, 1.0);
+        if (timing.grade === 'PERFECT') this.vibrate(10);
+      } else {
+        this.resolveHit(bestNote, bestNote.kind === 'chord', true, bestDeltaMs);
+      }
+    } else {
+      // Wrong-lane / empty tap: subtle muted-string thud + brief track ducking
+      this.audio.duckTrackMiss();
+      this.addTrauma(0.08);
+    }
+  }
+
+  public releaseLane(lane: number): void {
+    const count = this.getLaneCount();
+    const clamped = Math.max(0, Math.min(count - 1, lane));
+    this.lanesDown[clamped] = false;
+    if (this.activeHoldLane === clamped) {
+      this.activeHoldLane = null;
     }
   }
 
@@ -1226,6 +1504,14 @@ export class FretlineGame {
 
   public triggerStrum(): void {
     if (this.phase !== 'playing' || this.finaleCoastTimer > 0) return;
+
+    // In default Tap mode, Spacebar / the action button is 100% dedicated to OVERDRIVE!
+    if (this.settings.controlMode === 'tap') {
+      this.activateOverdrive();
+      return;
+    }
+
+    // Classic Strum mode: Spacebar activates Overdrive when full, AND strums the active lane
     if (this.strumCooldown > 0) {
       this.strumBufferTimer = 0.13;
       return;
@@ -1235,27 +1521,11 @@ export class FretlineGame {
     this.pickScalePulse = Math.max(this.pickScalePulse, 0.28);
 
     this.audio.unlock();
-    const canActivateOverdrive = !this.overdriveActive && this.overdriveCharge >= 1.0;
-
-    if (canActivateOverdrive) {
-      this.overdriveActive = true;
-      this.overdriveTimer = 8.0;
-      this.overdriveCharge = 1.0;
-      this.fovSurge = 13;
-      this.addTrauma(0.62);
-      if (!this.reducedMotion) this.hitstopTimer = 0.058;
-      this.audio.playChordStrum(true);
-      this.spawnPulseRing(0x38d9c0, 2.7);
-      this.flashImpact(this.currentX, 0x38d9c0, 12.0);
-      this.spawnPhraseArch();
-      this.showBanner('OVERDRIVE');
-      this.vibrate([30, 25, 45]);
-      for (let i = 0; i < 6; i++) this.stringEnergy[i] = 1.0;
-      this.tmpVec.set(this.currentX, 0.35, HIT_Z);
-      this.shards.spawnBurst(this.tmpVec, 0x38d9c0, 16, 1.4);
-    } else {
+    const activatedOd = this.activateOverdrive();
+    if (!activatedOd) {
       this.spawnPulseRing(this.overdriveActive ? 0x38d9c0 : 0xffe099, 1.25);
-      for (let i = 0; i < 6; i++) {
+      const count = this.getLaneCount();
+      for (let i = 0; i < count; i++) {
         this.stringEnergy[i] = Math.max(this.stringEnergy[i], 0.65);
       }
     }
@@ -1263,33 +1533,44 @@ export class FretlineGame {
     const judgedTime = this.getJudgedSongTime();
     let hitAny = false;
     for (const note of this.notes) {
-      if (note.resolved) continue;
+      if (note.resolved || note.holding) continue;
       const deltaMs = (judgedTime - note.targetTime) * 1000;
       const inStrumWindow = deltaMs >= -STRUM_WINDOW_MS && deltaMs <= STRUM_WINDOW_MS;
       if (note.kind === 'chord' && inStrumWindow) {
         this.resolveHit(note, true, true, deltaMs);
         hitAny = true;
       } else if (
+        note.kind === 'sustain' &&
+        inStrumWindow &&
+        note.lane === this.targetLane
+      ) {
+        note.holding = true;
+        this.activeHoldLane = note.lane;
+        const timing = this.evaluateTiming(deltaMs);
+        this.recordTiming(timing.grade, timing.drift);
+        this.recordSegment(timing.grade === 'PERFECT' ? 'perfect' : 'good');
+        this.hits++;
+        this.combo++;
+        if (this.combo > this.maxCombo) this.maxCombo = this.combo;
+        this.score += Math.round(110 * timing.scoreScale * this.getMultiplier());
+        if (this.usingRealTrack) {
+          this.audio.accentTrackHit(note.lane, timing.grade === 'PERFECT', this.overdriveActive);
+        } else {
+          this.audio.playGuitarPluck(note.lane, this.combo, this.overdriveActive);
+        }
+        hitAny = true;
+      } else if (
         note.kind === 'gem' &&
         inStrumWindow &&
-        Math.abs(note.lane - this.targetLane) <= (this.overdriveActive ? 2 : 1)
+        Math.abs(note.lane - this.targetLane) <= (this.overdriveActive ? 1 : 0)
       ) {
         this.resolveHit(note, false, true, deltaMs);
-        hitAny = true;
-      } else if (note.kind === 'obstacle' && this.overdriveActive && inStrumWindow) {
-        note.resolved = true;
-        this.scene.remove(note.mesh);
-        this.score += 180 * this.getMultiplier();
-        this.shards.spawnBurst(note.mesh.position, 0x38d9c0, 10, 1.2);
-        this.addTrauma(0.28);
-        this.flashImpact(note.mesh.position.x, 0x38d9c0, 6.5);
-        this.vibrate(20);
         hitAny = true;
       }
     }
 
-    if (!hitAny && !canActivateOverdrive) {
-      this.audio.playGuitarPluck(this.targetLane, this.combo, this.overdriveActive);
+    if (!hitAny && !activatedOd) {
+      this.audio.duckTrackMiss();
     }
   }
 
@@ -1317,36 +1598,57 @@ export class FretlineGame {
     return disc;
   }
 
-  private spawnNote(kind: NoteKind, lane: number, targetTime: number, lengthBeats = 0): void {
+  private spawnNote(kind: NoteKind, lane: number, targetTime: number, lengthBeats = 0, explicitLengthSec = 0): void {
     let mesh: THREE.Object3D;
     let lengthWorld = 0;
+    const count = this.getLaneCount();
+    const clampedLane = Math.max(0, Math.min(count - 1, lane));
+    const isBass = clampedLane < count / 2;
     const beatDur = 60 / this.getActiveBpm();
-    const lengthSec = kind === 'sustain' ? Math.max(0.45, lengthBeats * beatDur * 0.85) : 0;
-    const noteGeo = this.colorblindMode && lane >= 3 ? this.trebleBoxGeo : this.gemGeo;
+    const lengthSec =
+      kind === 'sustain'
+        ? explicitLengthSec > 0
+          ? explicitLengthSec
+          : Math.max(0.45, lengthBeats * beatDur * 0.85)
+        : 0;
+    const noteGeo = this.colorblindMode && !isBass ? this.trebleBoxGeo : this.gemGeo;
+    const laneX = laneToX(clampedLane, count);
 
     if (kind === 'gem') {
       const group = new THREE.Group();
-      const m = new THREE.Mesh(noteGeo, lane < 3 ? this.bassNoteMat : this.trebleNoteMat);
+      const m = new THREE.Mesh(noteGeo, isBass ? this.bassNoteMat : this.trebleNoteMat);
       m.castShadow = true;
       group.add(m);
-      group.add(this.makeContactDisc(lane < 3 ? this.bassDiscMat : this.trebleDiscMat));
-      group.position.set(laneToX(lane), 0.42, SPAWN_Z);
+      group.add(this.makeContactDisc(isBass ? this.bassDiscMat : this.trebleDiscMat));
+      group.position.set(laneX, 0.42, SPAWN_Z);
       mesh = group;
     } else if (kind === 'sustain') {
-      lengthWorld = Math.max(4.5, lengthSec * this.getBaseScrollSpeed());
+      lengthWorld = Math.max(4.8, lengthSec * this.getBaseScrollSpeed());
       const group = new THREE.Group();
-      const head = new THREE.Mesh(noteGeo, lane < 3 ? this.bassNoteMat : this.trebleNoteMat);
+      const head = new THREE.Mesh(noteGeo, isBass ? this.bassNoteMat : this.trebleNoteMat);
+      head.scale.setScalar(1.15);
       head.castShadow = true;
       group.add(head);
+      // Outer glowing ribbon tail
       const ribbon = new THREE.Mesh(
         this.sustainUnitGeo,
-        lane < 3 ? this.sustainBassMat : this.sustainTrebleMat
+        isBass ? this.sustainBassMat : this.sustainTrebleMat
       );
-      ribbon.scale.set(1, 1, lengthWorld);
-      ribbon.position.set(0, -0.05, -lengthWorld * 0.5);
+      ribbon.scale.set(1.65, 1.35, lengthWorld);
+      ribbon.position.set(0, -0.04, -lengthWorld * 0.5);
       group.add(ribbon);
-      group.add(this.makeContactDisc(lane < 3 ? this.bassDiscMat : this.trebleDiscMat));
-      group.position.set(laneToX(lane), 0.42, SPAWN_Z);
+      // Bright inner white-gold core rail so Long Notes are unmistakable
+      const core = new THREE.Mesh(this.sustainUnitGeo, this.archMat);
+      core.scale.set(0.65, 1.7, lengthWorld);
+      core.position.set(0, 0.02, -lengthWorld * 0.5);
+      group.add(core);
+      // End-cap gem marking where the hold completes
+      const endCap = new THREE.Mesh(noteGeo, isBass ? this.bassNoteMat : this.trebleNoteMat);
+      endCap.scale.setScalar(0.68);
+      endCap.position.set(0, 0, -lengthWorld);
+      group.add(endCap);
+      group.add(this.makeContactDisc(isBass ? this.bassDiscMat : this.trebleDiscMat));
+      group.position.set(laneX, 0.42, SPAWN_Z);
       mesh = group;
     } else if (kind === 'chord') {
       const group = new THREE.Group();
@@ -1376,7 +1678,7 @@ export class FretlineGame {
     this.notes.push({
       id: this.nextNoteId++,
       kind,
-      lane,
+      lane: clampedLane,
       targetTime,
       lengthSec,
       z: SPAWN_Z,
@@ -1397,6 +1699,7 @@ export class FretlineGame {
     } else {
       this.recordTiming(timing.grade, timing.drift);
     }
+    this.recordSegment(timing.grade === 'PERFECT' ? 'perfect' : 'good');
 
     note.resolved = true;
     this.scene.remove(note.mesh);
@@ -1437,11 +1740,15 @@ export class FretlineGame {
       if (!this.reducedMotion && activeStrum) this.hitstopTimer = Math.max(this.hitstopTimer, 0.042);
       if (activeStrum) this.vibrate(22);
     } else {
-      this.audio.playGuitarPluck(note.lane, this.combo, this.overdriveActive);
+      if (this.usingRealTrack) {
+        this.audio.accentTrackHit(note.lane, timing.grade === 'PERFECT', this.overdriveActive);
+      } else {
+        this.audio.playGuitarPluck(note.lane, this.combo, this.overdriveActive);
+      }
       this.stringEnergy[note.lane] = 1.0;
-      const col = note.lane < 3 ? pal.bassHex : pal.trebleHex;
-      this.shards.spawnBurst(note.mesh.position, col, 8, 0.95);
-      this.flashImpact(note.mesh.position.x, col, 4.2);
+      const col = note.lane < this.getLaneCount() / 2 ? pal.bassHex : pal.trebleHex;
+      this.shards.spawnBurst(note.mesh.position, col, timing.grade === 'PERFECT' ? 12 : 8, timing.grade === 'PERFECT' ? 1.15 : 0.95);
+      this.flashImpact(note.mesh.position.x, col, timing.grade === 'PERFECT' ? 5.8 : 4.2);
       this.addTrauma(timing.grade === 'PERFECT' ? 0.14 : 0.09);
       if (timing.grade === 'PERFECT') this.vibrate(10);
     }
@@ -1455,6 +1762,7 @@ export class FretlineGame {
     this.misses++;
     this.combo = 0;
     this.recordTiming('MISS', '');
+    this.recordSegment('miss');
 
     if (hitObstacle) {
       this.audio.playFretBuzz();
@@ -1464,7 +1772,7 @@ export class FretlineGame {
       this.shards.spawnBurst(note.mesh.position, 0xff295d, 12, 1.18);
       this.vibrate([40, 30, 40]);
     } else {
-      this.audio.playMissThud();
+      this.audio.duckTrackMiss();
       this.addTrauma(0.16);
     }
   }
@@ -1501,6 +1809,9 @@ export class FretlineGame {
       }
     }
 
+    this.dailyStreak = recordDailyPlay(getTodayDailyLabel());
+    const segmentEmojis = this.buildSegmentEmojis();
+
     this.emitHud();
     this.onRunComplete({
       score: this.score,
@@ -1522,6 +1833,10 @@ export class FretlineGame {
       seed: this.currentSeed,
       personalBest,
       isNewBest,
+      laneMode: this.settings.laneMode,
+      controlMode: this.settings.controlMode,
+      segmentEmojis,
+      dailyStreak: this.dailyStreak,
     });
 
     trackEvent('level_end', {
@@ -1607,8 +1922,17 @@ export class FretlineGame {
     const speed = this.getScrollSpeed();
 
     // Smoothly lerp dynamic biome palette based on MusicalMode & Overdrive
+    const nextEnvKey: MusicalMode | 'Overdrive' = this.overdriveActive ? 'Overdrive' : this.settings.mode;
+    if (nextEnvKey !== this.activeEnvKey) {
+      this.activeEnvKey = nextEnvKey;
+      this.scene.environment = this.textures.biomeEnvMaps[nextEnvKey];
+    }
     const targetPal = this.overdriveActive ? OVERDRIVE_PALETTE : BIOME_PALETTES[this.settings.mode];
     const lerpRate = Math.min(1, rawDt * 2.6);
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.color.lerp(targetPal.fog, lerpRate);
+      this.scene.fog.density = THREE.MathUtils.lerp(this.scene.fog.density, targetPal.fogDensity, lerpRate);
+    }
     this.curZenith.lerp(targetPal.zenith, lerpRate);
     this.curMidSky.lerp(targetPal.midSky, lerpRate);
     this.curHorizon.lerp(targetPal.horizon, lerpRate);
@@ -1660,7 +1984,7 @@ export class FretlineGame {
       }
     }
 
-    const targetX = laneToX(this.targetLane);
+    const targetX = laneToX(this.targetLane, this.getLaneCount());
     const dx = targetX - this.currentX;
     this.currentX += dx * Math.min(1, rawDt * 18);
     const desiredBank = THREE.MathUtils.clamp(-dx * 0.24, -0.45, 0.45);
@@ -1745,31 +2069,38 @@ export class FretlineGame {
     }
     (this.speedLines.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
 
-    // Standing-wave sine displacement on plucked guitar strings
+    // Standing-wave sine displacement + diegetic Overdrive charge fill on active guitar strings
+    const activeLanes = this.getLaneCount();
+    const comboEnergy = Math.min(1, this.combo / 32);
     for (let i = 0; i < 6; i++) {
-      this.stringEnergy[i] = Math.max(0, this.stringEnergy[i] - rawDt * 2.1);
+      const held = this.lanesDown[i] && i < activeLanes;
+      this.stringEnergy[i] = Math.max(held ? 0.55 : 0, this.stringEnergy[i] - rawDt * 2.1);
       const energy = this.stringEnergy[i];
       const mesh = this.stringMeshes[i];
+      if (!mesh.visible) continue;
       const posAttr = mesh.geometry.attributes.position as THREE.BufferAttribute;
       const base = this.stringBaseVerts[i];
 
-      if (energy > 0.02) {
-        const phase = this.elapsedClock * 68 + i * 1.9;
+      if (energy > 0.015) {
+        const phase = this.elapsedClock * 74 + i * 1.9;
         for (let v = 0; v < posAttr.count; v++) {
           const zVal = base[v * 3 + 2];
-          const env = Math.exp(-Math.abs(zVal - HIGHWAY_LENGTH * 0.42) * 0.032);
-          const disp = Math.sin(zVal * 0.45 + phase) * 0.12 * energy * env;
+          const env = Math.exp(-Math.abs(zVal - HIGHWAY_LENGTH * 0.42) * 0.03);
+          const disp = Math.sin(zVal * 0.48 + phase) * 0.18 * energy * env;
           posAttr.array[v * 3] = base[v * 3] + disp;
         }
         posAttr.needsUpdate = true;
       }
 
+      // Diegetic Overdrive meter fills strings progressively from low to high
+      const stringOdThreshold = (i + 1) / activeLanes;
+      const odCharged = this.overdriveCharge >= stringOdThreshold || this.overdriveActive;
       const mat = this.stringMaterials[i];
-      mat.emissiveIntensity = 0.34 + energy * 1.45;
-      if (energy > 0.35) {
+      mat.emissiveIntensity = 0.36 + energy * 1.65 + comboEnergy * 0.25 + (odCharged ? 0.42 : 0);
+      if (energy > 0.35 || this.overdriveActive) {
         mat.emissive.setHex(0xfff0c2);
       } else {
-        mat.emissive.copy(i < 3 ? this.curBass : this.curTreble);
+        mat.emissive.copy(i < activeLanes / 2 ? this.curBass : this.curTreble);
       }
     }
 
@@ -1802,7 +2133,8 @@ export class FretlineGame {
       this.runTime = this.songTime;
       const judgedTime = this.getJudgedSongTime();
 
-      if (this.runTime >= APP_CONFIG.runDurationSeconds && this.finaleCoastTimer <= 0) {
+      const runDur = this.getRunDuration();
+      if (this.runTime >= runDur && this.finaleCoastTimer <= 0) {
         this.finaleCoastTimer = FINALE_COAST_SECONDS;
         this.showBanner('FINALE FINISH');
         this.spawnPulseRing(this.curHalo.getHex(), 2.8);
@@ -1810,11 +2142,11 @@ export class FretlineGame {
       }
 
       if (this.finaleCoastTimer <= 0) {
-        this.section = getSongSection(this.runTime);
+        this.section = getSongSection(this.runTime, this.activeSongChart);
         if (this.section !== this.lastSection) {
           this.lastSection = this.section;
           this.spawnPhraseArch();
-          this.audio.playSectionRiser();
+          if (!this.usingRealTrack) this.audio.playSectionRiser();
           this.showBanner(this.section);
           this.fovSurge = Math.max(this.fovSurge, 4.2);
         }
@@ -1833,19 +2165,20 @@ export class FretlineGame {
         const track = SONG_TRACKS[this.settings.song];
         const firstOffset = track.firstBeatOffset;
 
-        // 1) Lookahead AudioContext beat scheduler for Synth Jam (~120ms ahead)
+        // 1) Lookahead AudioContext beat scheduler for Synth Jam (~120ms ahead) with adaptive vertical stems
         if (!this.usingRealTrack && audioNow > 0) {
           const lookaheadSec = 0.12;
           while (true) {
             const beatSongTime = firstOffset + this.nextAudioBeat * beatDuration;
             if (beatSongTime > this.songTime + lookaheadSec) break;
-            if (beatSongTime >= APP_CONFIG.runDurationSeconds) break;
+            if (beatSongTime >= runDur) break;
             const whenCtx = this.runStartAudioTime + this.pausedAudioAccum + beatSongTime;
             this.audio.triggerBeatAt(
               whenCtx,
               this.nextAudioBeat,
               this.overdriveActive,
-              getSongSection(beatSongTime)
+              getSongSection(beatSongTime),
+              this.combo
             );
             this.nextAudioBeat++;
           }
@@ -1859,22 +2192,43 @@ export class FretlineGame {
           this.kickPhase = 0;
         }
 
-        // 3) Spawn notes ahead so every note lands on HIT_Z at its exact beat targetTime
+        // 3) Spawn notes ahead so every note lands on HIT_Z at its exact timestamp
         const travelTime = Math.abs(SPAWN_Z - HIT_Z) / this.getBaseScrollSpeed();
-        while (true) {
-          const beatSongTime = firstOffset + this.nextSpawnBeat * beatDuration;
-          if (beatSongTime > judgedTime + travelTime + 0.35) break;
-          if (beatSongTime >= APP_CONFIG.runDurationSeconds - 1.5) break;
-          if (beatSongTime >= 1.2) {
-            const beatSection = getSongSection(beatSongTime);
-            const events = this.chart.nextBeatEvents(this.nextSpawnBeat, beatSection);
-            for (const ev of events) {
-              this.spawnNote(ev.kind, ev.lane, beatSongTime, ev.lengthBeats ?? 0);
+        if (this.activeSongChart) {
+          const chartNotes = this.activeSongChart.notes;
+          while (this.nextChartNoteIdx < chartNotes.length) {
+            const cn = chartNotes[this.nextChartNoteIdx];
+            if (cn.t > judgedTime + travelTime + 0.35) break;
+            const folded = foldLane(cn.lane, this.settings.laneMode);
+            if (cn.kind === 'hold' && cn.dur >= 0.45) {
+              this.spawnNote('sustain', folded, cn.t, 0, cn.dur);
+            } else if (cn.kind === 'chord') {
+              this.spawnNote('chord', folded, cn.t, 0, 0);
+            } else {
+              this.spawnNote('gem', folded, cn.t, 0, 0);
             }
+            this.nextChartNoteIdx++;
           }
-          this.nextSpawnBeat++;
+        } else {
+          while (true) {
+            const beatSongTime = firstOffset + this.nextSpawnBeat * beatDuration;
+            if (beatSongTime > judgedTime + travelTime + 0.35) break;
+            if (beatSongTime >= runDur - 1.5) break;
+            if (beatSongTime >= 1.2) {
+              const beatSection = getSongSection(beatSongTime);
+              const events = this.chart.nextBeatEvents(this.nextSpawnBeat, beatSection);
+              for (const ev of events) {
+                const folded = foldLane(ev.lane, this.settings.laneMode);
+                this.spawnNote(ev.kind, folded, beatSongTime, ev.lengthBeats ?? 0);
+              }
+            }
+            this.nextSpawnBeat++;
+          }
         }
       }
+
+      let anyApproachingHold = false;
+      let anyActiveHoldLane: number | null = null;
 
       for (let i = this.notes.length - 1; i >= 0; i--) {
         const note = this.notes[i];
@@ -1886,87 +2240,76 @@ export class FretlineGame {
         if (note.kind === 'gem') {
           note.mesh.children[0].rotation.y += dt * note.spinSpeed;
           note.mesh.children[0].rotation.x += dt * note.spinSpeed * 0.5;
+        } else if (note.kind === 'sustain') {
+          note.mesh.children[0].rotation.y += dt * note.spinSpeed * 1.2;
         } else if (note.kind === 'obstacle') {
           note.mesh.children[0].rotation.y += dt * 3.0;
           note.mesh.children[1].rotation.y += dt * 3.0;
         }
 
         if (note.kind === 'sustain' && !note.resolved) {
-          const headReached = deltaMs >= PASSIVE_EARLY_MS;
-          const tailPassed = judgedTime > note.targetTime + note.lengthSec + 0.12;
-          const onLane = Math.abs(this.currentX - note.mesh.position.x) < LANE_WIDTH * 0.68;
+          if (dtToHit > -0.15 && dtToHit < 1.35) {
+            anyApproachingHold = true;
+          }
+          const tailEnd = note.targetTime + note.lengthSec;
+          const isHeldNow =
+            this.settings.controlMode === 'tap'
+              ? this.lanesDown[note.lane]
+              : this.spaceHeld && this.targetLane === note.lane;
 
-          if (headReached && !tailPassed) {
-            if (onLane) {
-              if (!note.holding) {
-                note.holding = true;
-                const prevCombo = this.combo;
-                this.hits++;
-                this.combo++;
-                if (this.combo > this.maxCombo) this.maxCombo = this.combo;
-                this.checkComboMilestone(prevCombo);
-                this.recordTiming('GREAT', '');
-                this.audio.playGuitarPluck(note.lane, this.combo, this.overdriveActive);
+          if (note.holding) {
+            if (!isHeldNow) {
+              // Player released early — end hold cleanly without breaking combo
+              note.holding = false;
+              note.resolved = true;
+              this.scene.remove(note.mesh);
+            } else if (judgedTime >= tailEnd - 0.06) {
+              // Held all the way to completion — crisp burst + bonus!
+              note.holding = false;
+              note.resolved = true;
+              this.scene.remove(note.mesh);
+              this.score += 120 * this.getMultiplier();
+              if (!this.overdriveActive) {
+                this.overdriveCharge = Math.min(1, this.overdriveCharge + 0.045);
               }
-              this.stringEnergy[note.lane] = Math.max(this.stringEnergy[note.lane], 0.85);
+              const col = note.lane < this.getLaneCount() / 2 ? this.curBass.getHex() : this.curTreble.getHex();
+              this.tmpVec.set(laneToX(note.lane, this.getLaneCount()), 0.35, HIT_Z);
+              this.shards.spawnBurst(this.tmpVec, col, 12, 1.2);
+              this.spawnPulseRing(col, 1.65);
+              this.flashImpact(this.tmpVec.x, col, 6.0);
+              this.showBanner('HOLD COMPLETE!');
+              this.audio.playSustainShimmer(note.lane);
+            } else {
+              // Active Hold Rail: continuous spark beam + ticking +15 bonus points
+              anyActiveHoldLane = note.lane;
+              this.stringEnergy[note.lane] = 1.0;
               note.holdTickAccum += rawDt;
-              if (note.holdTickAccum >= 0.14) {
+              if (note.holdTickAccum >= 0.12) {
                 note.holdTickAccum = 0;
-                this.score += 35 * this.getMultiplier();
-                if (!this.overdriveActive) this.overdriveCharge = Math.min(1, this.overdriveCharge + 0.02);
-                this.audio.playSustainShimmer(note.lane);
+                this.score += 15 * this.getMultiplier();
+                if (!this.overdriveActive) this.overdriveCharge = Math.min(1, this.overdriveCharge + 0.015);
+                const col = note.lane < this.getLaneCount() / 2 ? this.curBass.getHex() : this.curTreble.getHex();
+                this.tmpVec.set(laneToX(note.lane, this.getLaneCount()), 0.35, HIT_Z);
+                this.shards.spawnBurst(this.tmpVec, col, 3, 0.72);
+                this.flashImpact(this.tmpVec.x, col, 3.2);
+                if (!this.usingRealTrack) this.audio.playSustainShimmer(note.lane);
               }
             }
-          } else if (tailPassed) {
-            note.resolved = true;
-            this.scene.remove(note.mesh);
-            if (!note.holding) {
-              this.misses++;
-              this.combo = 0;
-              this.recordTiming('MISS', '');
-            }
+          } else if (deltaMs > MISS_AFTER_MS) {
+            // Missed the hold head completely
+            this.resolveMiss(note, false);
           }
           continue;
         }
 
-        // Fixed-ms hit evaluation (independent of scroll speed, BPM, or Overdrive)
-        if (!note.resolved) {
-          const inPassiveWindow = deltaMs >= PASSIVE_EARLY_MS && deltaMs <= PASSIVE_LATE_MS;
-          if (inPassiveWindow) {
-            if (note.kind === 'gem') {
-              if (Math.abs(this.currentX - note.mesh.position.x) < LANE_WIDTH * 0.62) {
-                this.resolveHit(note, false, false, deltaMs);
-              }
-            } else if (note.kind === 'chord') {
-              this.resolveHit(note, true, false, deltaMs);
-            } else if (note.kind === 'obstacle') {
-              if (Math.abs(this.currentX - note.mesh.position.x) < LANE_WIDTH * 0.56) {
-                if (this.overdriveActive) {
-                  note.resolved = true;
-                  this.scene.remove(note.mesh);
-                  this.score += 180 * this.getMultiplier();
-                  this.shards.spawnBurst(note.mesh.position, 0x38d9c0, 10, 1.2);
-                  this.addTrauma(0.26);
-                  this.flashImpact(note.mesh.position.x, 0x38d9c0, 6.5);
-                } else {
-                  this.resolveMiss(note, true);
-                }
-              }
-            }
-          } else if (deltaMs > MISS_AFTER_MS) {
-            if (note.kind === 'obstacle') {
-              note.resolved = true;
-              this.scene.remove(note.mesh);
-              this.dodges++;
-              if (Math.abs(note.lane - this.targetLane) === 1) {
-                this.score += 60 * this.getMultiplier();
-                this.recordTiming('CLOSE!', '');
-                this.audio.playCloseDodgeZing();
-                this.shards.spawnBurst(this.pickGroup.position, this.curTreble.getHex(), 6, 0.75);
-              }
-            } else {
-              this.resolveMiss(note, false);
-            }
+        // Active Tap-on-the-Beat miss evaluation (notes must be actively tapped/strummed, never auto-collected)
+        if (!note.resolved && deltaMs > MISS_AFTER_MS) {
+          if (note.kind === 'obstacle') {
+            note.resolved = true;
+            this.scene.remove(note.mesh);
+            this.dodges++;
+          } else {
+            this.resolveMiss(note, false);
           }
         }
 
@@ -1974,9 +2317,12 @@ export class FretlineGame {
           this.notes.splice(i, 1);
         }
       }
+      this.approachingHold = anyApproachingHold;
+      this.activeHoldLane = anyActiveHoldLane;
     } else if (this.phase === 'menu') {
-      const menuLane = Math.round(2.5 + Math.sin(this.elapsedClock * 0.55) * 1.8);
-      this.targetLane = Math.max(0, Math.min(5, menuLane));
+      const maxL = this.getLaneCount() - 1;
+      const menuLane = Math.round(maxL * 0.5 + Math.sin(this.elapsedClock * 0.55) * (maxL * 0.45));
+      this.targetLane = Math.max(0, Math.min(maxL, menuLane));
     }
 
     this.shards.step(dt);
@@ -2024,6 +2370,9 @@ export class FretlineGame {
     this.highwayMat.uniforms.uScroll.value = this.scrollOffset;
     this.highwayMat.uniforms.uBeat.value = this.beatPulse;
     this.highwayMat.uniforms.uOverdrive.value = smoothOv;
+    this.highwayMat.uniforms.uOverdriveCharge.value = this.overdriveCharge;
+    this.highwayMat.uniforms.uComboEnergy.value = Math.min(1, this.combo / 32);
+    this.highwayMat.uniforms.uLaneCount.value = this.getLaneCount();
     this.highwayMat.uniforms.uActiveLane.value = this.targetLane;
     this.highwayMat.uniforms.uBassColor.value.copy(this.curBass);
     this.highwayMat.uniforms.uTrebleColor.value.copy(this.curTreble);
@@ -2059,7 +2408,8 @@ export class FretlineGame {
     const total = this.hits + this.misses;
     const accuracy = total > 0 ? Math.round((this.hits / total) * 100) : 100;
     const perfectRatio = total > 0 ? this.perfectCount / total : 1;
-    const remaining = Math.max(0, APP_CONFIG.runDurationSeconds - this.runTime);
+    const runDur = this.getRunDuration();
+    const remaining = Math.max(0, runDur - this.runTime);
     this.onHudUpdate({
       phase: this.phase,
       score: this.score,
@@ -2077,9 +2427,13 @@ export class FretlineGame {
       goodCount: this.goodCount,
       section: this.section,
       timeRemaining: remaining,
-      progress: Math.min(1, this.runTime / APP_CONFIG.runDurationSeconds),
+      progress: Math.min(1, this.runTime / Math.max(1, runDur)),
       muted: this.audio.isMuted(),
       activeLane: this.targetLane,
+      laneCount: this.getLaneCount(),
+      activeLanesDown: this.lanesDown.slice(0, this.getLaneCount()),
+      activeHoldLane: this.activeHoldLane,
+      approachingHold: this.approachingHold,
       activeBpm: this.getActiveBpm(),
       beatPulse: this.beatPulse,
       grade: computeGrade(accuracy, this.score, perfectRatio),
@@ -2093,6 +2447,7 @@ export class FretlineGame {
       calibrationMs: this.calibrationMs,
       colorblindMode: this.colorblindMode,
       settings: this.settings,
+      dailyStreak: this.dailyStreak,
     });
   }
 
@@ -2148,54 +2503,122 @@ export class FretlineGame {
     this.pipeline.resize(w, h);
   };
 
+  private keyToTapLane(code: string, key: string): number | null {
+    if (this.settings.laneMode === '4lane') {
+      if (code === 'KeyA' || code === 'KeyJ') return 0;
+      if (code === 'KeyS' || code === 'KeyK') return 1;
+      if (code === 'KeyD' || code === 'KeyL') return 2;
+      if (code === 'KeyF' || code === 'Semicolon') return 3;
+      if (key >= '1' && key <= '4') return Number(key) - 1;
+      return null;
+    }
+    if (key >= '1' && key <= '6') return Number(key) - 1;
+    if (code === 'KeyA') return 0;
+    if (code === 'KeyS') return 1;
+    if (code === 'KeyD') return 2;
+    if (code === 'KeyF') return 3;
+    if (code === 'KeyJ') return 4;
+    if (code === 'KeyK') return 5;
+    return null;
+  }
+
   private handleKeyDown = (e: KeyboardEvent): void => {
-    if (e.code === 'ArrowLeft' || e.code === 'KeyA') {
-      e.preventDefault();
-      this.moveLane(-1);
-    } else if (e.code === 'ArrowRight' || e.code === 'KeyD') {
-      e.preventDefault();
-      this.moveLane(1);
-    } else if (e.code === 'Space') {
+    if (e.code === 'KeyP' || e.code === 'Escape') {
+      if (this.phase === 'playing' || this.phase === 'paused') {
+        this.togglePause();
+      }
+      return;
+    }
+    if (e.code === 'KeyM') {
+      this.toggleMute();
+      return;
+    }
+    if (e.code === 'Space') {
       const tag = document.activeElement?.tagName;
       const isInteractive = tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'A' || tag === 'SUMMARY';
       if (this.phase === 'playing') {
         e.preventDefault();
-        this.triggerStrum();
+        if (!e.repeat) {
+          this.spaceHeld = true;
+          this.triggerStrum();
+        }
       } else if (!isInteractive && (this.phase === 'menu' || this.phase === 'gameover')) {
         e.preventDefault();
         void this.startRun();
       }
-    } else if (e.code === 'KeyP' || e.code === 'Escape') {
-      if (this.phase === 'playing' || this.phase === 'paused') {
-        this.togglePause();
+      return;
+    }
+
+    if (this.settings.controlMode === 'classic') {
+      if (e.code === 'ArrowLeft' || e.code === 'KeyA') {
+        e.preventDefault();
+        this.moveLane(-1);
+      } else if (e.code === 'ArrowRight' || e.code === 'KeyD') {
+        e.preventDefault();
+        this.moveLane(1);
+      } else if (e.key >= '1' && e.key <= String(this.getLaneCount())) {
+        this.setLane(Number(e.key) - 1);
       }
-    } else if (e.code === 'KeyM') {
-      this.toggleMute();
-    } else if (e.key >= '1' && e.key <= '6') {
-      this.setLane(Number(e.key) - 1);
+      return;
+    }
+
+    // Active Tap-on-the-Beat mode
+    if (e.repeat) return;
+    const tapLane = this.keyToTapLane(e.code, e.key);
+    if (tapLane !== null && this.phase === 'playing') {
+      e.preventDefault();
+      this.pressLane(tapLane);
+    }
+  };
+
+  private handleKeyUp = (e: KeyboardEvent): void => {
+    if (e.code === 'Space') {
+      this.spaceHeld = false;
+      return;
+    }
+    const tapLane = this.keyToTapLane(e.code, e.key);
+    if (tapLane !== null) {
+      this.releaseLane(tapLane);
     }
   };
 
   private pointerToLane(clientX: number): number {
     const rect = this.renderer.domElement.getBoundingClientRect();
     const norm = THREE.MathUtils.clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1);
-    const mapped = THREE.MathUtils.clamp((norm - 0.1) / 0.8, 0, 0.999);
-    return Math.floor(mapped * APP_CONFIG.laneCount);
+    const mapped = THREE.MathUtils.clamp((norm - 0.08) / 0.84, 0, 0.999);
+    return Math.floor(mapped * this.getLaneCount());
   }
+
+  private activePointerLanes = new Map<number, number>();
 
   private handlePointerDown = (e: PointerEvent): void => {
     if (this.phase !== 'playing') return;
     this.pointerDown = true;
-    this.setLane(this.pointerToLane(e.clientX));
+    const lane = this.pointerToLane(e.clientX);
+    this.activePointerLanes.set(e.pointerId, lane);
+    if (this.settings.controlMode === 'tap') {
+      this.pressLane(lane);
+    } else {
+      this.setLane(lane);
+    }
   };
 
   private handlePointerMove = (e: PointerEvent): void => {
     if (!this.pointerDown || this.phase !== 'playing') return;
-    this.setLane(this.pointerToLane(e.clientX));
+    if (this.settings.controlMode === 'classic') {
+      this.setLane(this.pointerToLane(e.clientX));
+    }
   };
 
-  private handlePointerUp = (): void => {
+  private handlePointerUp = (e: PointerEvent): void => {
     this.pointerDown = false;
+    const prev = this.activePointerLanes.get(e.pointerId);
+    if (prev !== undefined) {
+      this.activePointerLanes.delete(e.pointerId);
+      if (this.settings.controlMode === 'tap') {
+        this.releaseLane(prev);
+      }
+    }
   };
 
   private handleContextLost = (e: Event): void => {
@@ -2226,6 +2649,7 @@ export class FretlineGame {
   private bindEvents(): void {
     window.addEventListener('resize', this.handleResize);
     window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
     const dom = this.renderer.domElement;
     dom.addEventListener('pointerdown', this.handlePointerDown);
     dom.addEventListener('webglcontextlost', this.handleContextLost, false);
@@ -2242,6 +2666,7 @@ export class FretlineGame {
     const dom = this.renderer.domElement;
     window.removeEventListener('resize', this.handleResize);
     window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
     dom.removeEventListener('pointerdown', this.handlePointerDown);
     dom.removeEventListener('webglcontextlost', this.handleContextLost);
     dom.removeEventListener('webglcontextrestored', this.handleContextRestored);
