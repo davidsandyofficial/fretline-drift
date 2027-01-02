@@ -1,6 +1,9 @@
 import { defineConfig } from 'vite';
 
 export default defineConfig({
+  esbuild: {
+    drop: ['debugger'],
+  },
   base: './',
   build: {
     target: 'es2022',
@@ -8,6 +11,7 @@ export default defineConfig({
     assetsInlineLimit: 4096,
     sourcemap: false,
     minify: 'esbuild',
+    cssMinify: true,
     rollupOptions: {
       output: {
         manualChunks: {

@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { AudioEngine } from '../audio/AudioEngine';
-import { MicPitchEngine, type MicStartResult } from '../audio/MicPitchEngine';
+import type { MicPitchEngine, MicStartResult } from '../audio/MicPitchEngine';
 import { accuracyBucket, trackEvent } from '../analytics';
 import { APP_CONFIG, SONG_TRACKS } from '../config';
 import { CANYON_FRAGMENT_SHADER, CANYON_VERTEX_SHADER } from '../shaders/canyonShader';
@@ -251,7 +251,26 @@ export class FretlineGame {
   private audioLoading = false;
   private calibrationMs = 0;
   private micLatencyMs = 0;
-  private mic = new MicPitchEngine();
+  private mic: MicPitchEngine | null = null;
+  private async ensureMic(): Promise<MicPitchEngine> {
+    if (this.mic) return this.mic;
+    const { MicPitchEngine } = await import('../audio/MicPitchEngine');
+    const engine = new MicPitchEngine();
+    engine.setCallbacks({
+      onReading: (reading) => {
+        this.micActiveLane = reading.lane;
+        this.onMicReading?.(reading);
+      },
+      onPluck: (lane) => {
+        this.triggerMicPluck(lane);
+      },
+      onSustainChange: (lane) => {
+        this.micActiveLane = lane;
+      },
+    });
+    this.mic = engine;
+    return engine;
+  }
   private micStatus: MicStatus = 'idle';
   private micActiveLane: number | null = null;
   private onMicReading?: (reading: MicReading) => void;
@@ -311,6 +330,11 @@ export class FretlineGame {
   private strumCooldown = 0;
   private strumBufferTimer = 0;
   private reducedMotion = false;
+  private pickVelX = 0;
+  private pickScaleVel = 0;
+  private hitFlash = 0;
+  private lastHitFlashMs = 0;
+  private drsWarmup = true;
   private trauma = 0;
   private hitstopTimer = 0;
   private fovSurge = 0;
@@ -356,7 +380,8 @@ export class FretlineGame {
       powerPreference: 'high-performance',
       alpha: false,
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const isCoarsePointer = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isCoarsePointer ? 1.5 : 2));
     this.renderer.setSize(w, h);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping =
@@ -386,6 +411,7 @@ export class FretlineGame {
       if (savedLane === '4lane' || savedLane === '6string') {
         this.settings.laneMode = savedLane;
       }
+      this.audio.setLaneCount(this.getLaneCount());
       const savedCtrl = localStorage.getItem('sml_fd_control_mode_v2');
       if (savedCtrl === 'slide' || savedCtrl === 'tap' || savedCtrl === 'classic') {
         this.settings.controlMode = savedCtrl;
@@ -398,18 +424,6 @@ export class FretlineGame {
     this.scene.environment = this.textures.envMap;
 
     this.initSharedMaterials();
-    this.mic.setCallbacks({
-      onReading: (reading) => {
-        this.micActiveLane = reading.lane;
-        this.onMicReading?.(reading);
-      },
-      onPluck: (lane) => {
-        this.triggerMicPluck(lane);
-      },
-      onSustainChange: (lane) => {
-        this.micActiveLane = lane;
-      },
-    });
     this.shards = new PhysicsShards(this.scene);
     void this.shards.init();
 
@@ -1116,13 +1130,14 @@ export class FretlineGame {
   }
 
   public isMicActive(): boolean {
-    return this.mic.isActive();
+    return this.mic ? this.mic.isActive() : false;
   }
 
   public async startMic(): Promise<MicStartResult> {
     this.micStatus = 'starting';
     this.emitHud();
-    const res = await this.mic.start();
+    const mic = await this.ensureMic();
+    const res = await mic.start();
     if (res.ok) {
       this.micStatus = 'active';
     } else {
@@ -1133,7 +1148,7 @@ export class FretlineGame {
   }
 
   public stopMic(): void {
-    this.mic.stop();
+    this.mic?.stop();
     this.micStatus = 'idle';
     this.micActiveLane = null;
     this.emitHud();
@@ -1180,7 +1195,7 @@ export class FretlineGame {
       void this.enableMicMode();
       return;
     }
-    if (this.settings.controlMode === 'mic' && this.mic.isActive()) {
+    if (this.settings.controlMode === 'mic' && this.mic?.isActive()) {
       this.stopMic();
     }
     if (this.settings.controlMode === controlMode) return;
@@ -1323,14 +1338,34 @@ export class FretlineGame {
     return this.colorblindMode;
   }
 
-  public setReducedMotion(enabled: boolean): void {
+  public setReducedMotion(enabled: boolean, persist = false): void {
     this.reducedMotion = enabled;
+    if (persist) {
+      try {
+        localStorage.setItem('sml_fd_reduced_motion', enabled ? '1' : '0');
+      } catch {
+        // Ignore storage restrictions
+      }
+    }
     if (enabled) {
       this.trauma = 0;
       this.fovSurge = 0;
       this.hitstopTimer = 0;
       this.camBank = 0;
+      this.hitFlash = 0;
     }
+  }
+
+  /**
+   * WCAG 2.1 AA 2.3.1 flash-rate limiter: caps post-process hit flashes to < 3 Hz
+   * (minimum 350ms between flashes) and disables them completely in Reduced Motion.
+   */
+  private triggerHitFlash(strength: number): void {
+    if (this.reducedMotion) return;
+    const now = performance.now();
+    if (now - this.lastHitFlashMs < 350) return;
+    this.lastHitFlashMs = now;
+    this.hitFlash = Math.min(0.85, Math.max(this.hitFlash, strength));
   }
 
   public getRendererLabel(): string {
@@ -1925,6 +1960,8 @@ export class FretlineGame {
       this.shards.spawnBurst(note.mesh.position, pal.haloHex, activeStrum ? 16 : 9, activeStrum ? 1.35 : 0.9);
       this.spawnPulseRing(pal.haloHex, activeStrum ? 2.2 : 1.4);
       this.flashImpact(0, pal.haloHex, activeStrum ? 10.5 : 6.0);
+      this.triggerHitFlash(activeStrum ? 0.8 : 0.45);
+      this.pickScaleVel += activeStrum ? 4.2 : 2.6;
       this.fovSurge = Math.max(this.fovSurge, activeStrum ? 6.0 : 3.2);
       this.addTrauma(activeStrum ? 0.38 : 0.2);
       if (!this.reducedMotion && activeStrum) this.hitstopTimer = Math.max(this.hitstopTimer, 0.042);
@@ -1939,6 +1976,10 @@ export class FretlineGame {
       const col = note.lane < this.getLaneCount() / 2 ? pal.bassHex : pal.trebleHex;
       this.shards.spawnBurst(note.mesh.position, col, timing.grade === 'PERFECT' ? 12 : 8, timing.grade === 'PERFECT' ? 1.15 : 0.95);
       this.flashImpact(note.mesh.position.x, col, timing.grade === 'PERFECT' ? 5.8 : 4.2);
+      if (timing.grade === 'PERFECT') {
+        this.triggerHitFlash(0.55);
+        this.pickScaleVel += 3.0;
+      }
       this.addTrauma(timing.grade === 'PERFECT' ? 0.14 : 0.09);
       if (this.settings.controlMode === 'slide' || timing.grade === 'PERFECT') this.vibrate(10);
     }
@@ -2161,7 +2202,15 @@ export class FretlineGame {
     }
     this.fovSurge = Math.max(0, this.fovSurge - rawDt * 16);
     this.trauma = Math.max(0, this.trauma - rawDt * 1.9);
-    this.pickScalePulse = Math.max(0, this.pickScalePulse - rawDt * 2.8);
+    // 2nd-order spring bounce for squash & stretch on hits
+    const scaleAccel = -150 * this.pickScalePulse - 18 * this.pickScaleVel;
+    this.pickScaleVel += scaleAccel * rawDt;
+    this.pickScalePulse = Math.max(-0.08, Math.min(0.35, this.pickScalePulse + this.pickScaleVel * rawDt));
+    if (Math.abs(this.pickScalePulse) < 0.002 && Math.abs(this.pickScaleVel) < 0.01) {
+      this.pickScalePulse = 0;
+      this.pickScaleVel = 0;
+    }
+    this.hitFlash = Math.max(0, this.hitFlash - rawDt * 4.5);
     this.impactLightIntensity = Math.max(0, this.impactLightIntensity - rawDt * 26);
     this.impactLight.intensity = this.impactLightIntensity;
 
@@ -2176,7 +2225,15 @@ export class FretlineGame {
 
     const targetX = laneToX(this.targetLane, this.getLaneCount());
     const dx = targetX - this.currentX;
-    this.currentX += dx * Math.min(1, rawDt * 18);
+    const springK = this.reducedMotion ? 220 : 300;
+    const springC = this.reducedMotion ? 30 : 28;
+    const ax = dx * springK - this.pickVelX * springC;
+    this.pickVelX += ax * rawDt;
+    this.currentX += this.pickVelX * rawDt;
+    if (Math.abs(dx) < 0.005 && Math.abs(this.pickVelX) < 0.02) {
+      this.currentX = targetX;
+      this.pickVelX = 0;
+    }
     const desiredBank = THREE.MathUtils.clamp(-dx * 0.24, -0.45, 0.45);
     this.currentBank += (desiredBank - this.currentBank) * Math.min(1, rawDt * 14);
     // Predictive camera banking (+/- 2.6 deg max, gated by reducedMotion)
@@ -2487,7 +2544,7 @@ export class FretlineGame {
               : this.settings.controlMode === 'tap'
                 ? this.lanesDown[note.lane]
                 : this.settings.controlMode === 'mic'
-                  ? this.mic.getCurrentSustainLane() === note.lane || this.micActiveLane === note.lane
+                  ? this.mic?.getCurrentSustainLane() === note.lane || this.micActiveLane === note.lane
                   : this.spaceHeld && this.targetLane === note.lane;
 
           if (note.holding) {
@@ -2642,20 +2699,24 @@ export class FretlineGame {
     this.highwayMat.uniforms.uHaloColor.value.copy(this.curHalo);
     this.highwayMat.uniforms.uStringEnergy.value = this.stringEnergy;
 
-    const shake = this.trauma * this.trauma;
+    const shake = this.reducedMotion ? 0 : this.trauma * this.trauma;
     const baseFov = this.getBaseFov(this.camera.aspect);
     const targetFov = this.reducedMotion
       ? baseFov
       : baseFov + this.fovSurge + (this.overdriveActive ? 6 : 0) + this.beatPulse * 1.6;
-    this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, Math.min(1, rawDt * 10));
-    this.camera.updateProjectionMatrix();
+    const nextFov = THREE.MathUtils.lerp(this.camera.fov, targetFov, Math.min(1, rawDt * 10));
+    if (Math.abs(nextFov - this.camera.fov) > 0.005) {
+      this.camera.fov = nextFov;
+      this.camera.updateProjectionMatrix();
+    }
 
-    const shakeX = (Math.random() - 0.5) * shake * 0.65;
-    const shakeY = (Math.random() - 0.5) * shake * 0.45;
-    const shakeRoll = (Math.random() - 0.5) * shake * 0.045;
+    const shakeX = shake > 0 ? (Math.random() - 0.5) * shake * 0.65 : 0;
+    const shakeY = shake > 0 ? (Math.random() - 0.5) * shake * 0.45 : 0;
+    const shakeRoll = shake > 0 ? (Math.random() - 0.5) * shake * 0.045 : 0;
+    const beatBob = this.reducedMotion ? 0 : this.beatPulse * 0.08;
     this.camera.position.x =
       THREE.MathUtils.lerp(this.camera.position.x, this.currentX * 0.28, rawDt * 6) + shakeX;
-    this.camera.position.y = 4.4 + this.beatPulse * 0.08 + shakeY;
+    this.camera.position.y = 4.4 + beatBob + shakeY;
     this.camera.position.z = THREE.MathUtils.lerp(this.camera.position.z, this.camBaseZ, rawDt * 6);
     this.camera.lookAt(this.currentX * 0.16, 0.25, -18);
     this.camera.rotation.z += this.camBank + shakeRoll;
@@ -2724,17 +2785,37 @@ export class FretlineGame {
     const dt = Math.min(0.05, Math.max(0.001, rawMs / 1000));
     this.lastFrameTime = now;
 
-    // Lightweight Dynamic Resolution Scaling (DRS) check every ~1.2s
+    // Adaptive Dynamic Resolution Scaling (DRS) + auto low-power direct fast-path
     if (!this.contextLost && this.settings.quality !== 'low') {
-      this.avgFrameMs = this.avgFrameMs * 0.92 + Math.min(100, rawMs) * 0.08;
-      this.drsAccum += dt;
-      if (this.drsAccum >= 1.2) {
+      const alpha = this.drsWarmup ? 0.35 : 0.12;
+      this.avgFrameMs = this.avgFrameMs * (1 - alpha) + Math.min(250, rawMs) * alpha;
+      this.drsAccum += Math.min(1.0, rawMs / 1000);
+      const interval = this.drsWarmup ? 0.35 : 0.9;
+      if (this.drsAccum >= interval) {
         this.drsAccum = 0;
+        this.drsWarmup = false;
         const curScale = this.pipeline.getResolutionScale();
-        if (this.avgFrameMs > 28 && curScale > 0.65) {
-          this.pipeline.setResolutionScale(curScale - 0.1);
-        } else if (this.avgFrameMs < 15.5 && curScale < 1.0) {
-          this.pipeline.setResolutionScale(curScale + 0.08);
+        const isCoarse = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+        const maxPr = isCoarse ? 1.5 : 2;
+        const basePr = Math.min(window.devicePixelRatio || 1, maxPr);
+        if (this.avgFrameMs > 42) {
+          this.pipeline.setDirectFallback(true);
+          const nextScale = Math.max(0.55, curScale - 0.25);
+          this.pipeline.setResolutionScale(nextScale);
+          this.renderer.setPixelRatio(Math.max(0.75, basePr * nextScale));
+          this.renderer.shadowMap.autoUpdate = false;
+        } else if (this.avgFrameMs > 26 && curScale > 0.55) {
+          const nextScale = Math.max(0.55, curScale - 0.1);
+          this.pipeline.setResolutionScale(nextScale);
+        } else if (this.avgFrameMs < 16.5) {
+          if (this.pipeline.isDirectFallback()) {
+            this.pipeline.setDirectFallback(false);
+            this.renderer.setPixelRatio(basePr);
+            this.renderer.shadowMap.autoUpdate = true;
+            this.renderer.shadowMap.needsUpdate = true;
+          } else if (curScale < 1.0) {
+            this.pipeline.setResolutionScale(Math.min(1.0, curScale + 0.08));
+          }
         }
       }
     }
@@ -2755,6 +2836,8 @@ export class FretlineGame {
       blurStrength: this.reducedMotion ? 0 : baseBlur,
       overdrive: this.skyMat.uniforms.uOverdrive.value,
       beat: this.beatPulse,
+      hitFlash: this.hitFlash,
+      reducedMotion: this.reducedMotion,
     });
   };
 
@@ -2933,7 +3016,7 @@ export class FretlineGame {
 
   public dispose(): void {
     this.disposed = true;
-    this.mic.stop();
+    this.mic?.stop();
     cancelAnimationFrame(this.rafId);
     const dom = this.renderer.domElement;
     window.removeEventListener('resize', this.handleResize);

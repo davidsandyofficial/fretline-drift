@@ -22,6 +22,8 @@ export const POST_FRAGMENT_SHADER = /* glsl */ `
   uniform float uBloomStrength;
   uniform float uOverdrive;
   uniform float uBeat;
+  uniform float uHitFlash;
+  uniform float uReducedMotion;
   varying vec2 vUv;
 
   float hash(vec2 p) {
@@ -57,11 +59,12 @@ export const POST_FRAGMENT_SHADER = /* glsl */ `
     // Additive selective bloom on bright emissive elements only (in linear HDR space)
     if (uBloomStrength > 0.005) {
       vec3 bloom = texture2D(tBloom, vUv).rgb;
-      col += bloom * uBloomStrength;
+      float hitBoost = (1.0 - uReducedMotion) * uHitFlash * 0.45;
+      col += bloom * (uBloomStrength + hitBoost);
     }
 
-    // Subtle edge chromatic sheen during Overdrive
-    if (uOverdrive > 0.05) {
+    // Subtle edge chromatic sheen during Overdrive (disabled in reduced-motion)
+    if (uOverdrive > 0.05 && uReducedMotion < 0.5) {
       float shift = 0.0020 * uOverdrive * smoothstep(0.26, 0.86, dist);
       col.r = mix(col.r, texture2D(tDiffuse, vUv + toEdge * shift).r, 0.55);
       col.b = mix(col.b, texture2D(tDiffuse, vUv - toEdge * shift).b, 0.55);
@@ -75,14 +78,16 @@ export const POST_FRAGMENT_SHADER = /* glsl */ `
     col *= mix(shadowTint, highlightTint, smoothstep(0.12, 0.78, luma));
 
     // ACES Filmic tone mapping (HDR linear -> [0,1] linear)
-    col = acesFilm(col * (1.02 + uBeat * 0.035));
+    float beatLift = (1.0 - uReducedMotion) * (uBeat * 0.035 + uHitFlash * 0.09);
+    col = acesFilm(col * (1.02 + beatLift));
 
     // Linear -> sRGB display encoding
     col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
 
-    // Subtle cinematic vignette
+    // Subtle cinematic vignette (lifts slightly on Perfect hit)
     float vig = 1.0 - smoothstep(0.48, 0.98, dist);
-    col *= mix(0.72, 1.0, vig);
+    float vigFloor = mix(0.72, 0.80, (1.0 - uReducedMotion) * uHitFlash);
+    col *= mix(vigFloor, 1.0, vig);
 
     // Ultra-fine animated film grain
     float grain = (hash(vUv * 480.0 + fract(uTime * 13.7)) - 0.5) * 0.016;
