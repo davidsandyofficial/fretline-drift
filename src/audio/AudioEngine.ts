@@ -61,6 +61,7 @@ export class AudioEngine {
   private mode: MusicalMode = 'Major';
   private bpm = 118;
   private chordIndex = 0;
+  private laneCount = 6;
 
   // Real MP3 track playback state (synced to AudioContext.currentTime)
   private songBuffers = new Map<SongId, AudioBuffer>();
@@ -367,10 +368,17 @@ export class AudioEngine {
     return prog[this.chordIndex % prog.length];
   }
 
+  public setLaneCount(count: number): void {
+    this.laneCount = count === 4 ? 4 : 6;
+  }
+
   private makePan(lane: number): StereoPannerNode | null {
     if (!this.ctx || typeof this.ctx.createStereoPanner !== 'function') return null;
     const pan = this.ctx.createStereoPanner();
-    pan.pan.value = -0.6 + (Math.max(0, Math.min(5, lane)) / 5) * 1.2;
+    const maxIdx = Math.max(1, this.laneCount - 1);
+    const spread = this.laneCount === 4 ? 0.55 : 0.6;
+    const norm = Math.max(0, Math.min(maxIdx, lane)) / maxIdx;
+    pan.pan.value = -spread + norm * (spread * 2);
     return pan;
   }
 

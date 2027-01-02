@@ -555,6 +555,10 @@ export class GameUI {
             <input type="checkbox" data-ref="colorblind-mode" />
             <span>Colorblind-safe palette &amp; distinct shapes</span>
           </label>
+          <label class="sml-game-toggle-row">
+            <input type="checkbox" data-ref="reduced-motion" />
+            <span>Reduced motion &amp; screen shake</span>
+          </label>
           <button type="button" class="sml-game-primary-btn" data-action="resume">
             Resume Run
           </button>
@@ -1094,15 +1098,27 @@ export class GameUI {
 
     syncSettings();
 
+    let savedReduced: boolean | null = null;
+    try {
+      const raw = localStorage.getItem('sml_fd_reduced_motion');
+      if (raw === '1') savedReduced = true;
+      else if (raw === '0') savedReduced = false;
+    } catch {
+      // Ignore storage restrictions
+    }
     const prefersReduced =
-      window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      savedReduced !== null
+        ? savedReduced
+        : Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
     rmToggles.forEach((t) => (t.checked = prefersReduced));
     this.game.setReducedMotion(prefersReduced);
     rmToggles.forEach((t) => {
       t.addEventListener('change', () => {
         const next = t.checked;
         rmToggles.forEach((other) => (other.checked = next));
-        this.game.setReducedMotion(next);
+        this.game.setReducedMotion(next, true);
+        this.announce(next ? 'Reduced motion enabled' : 'Reduced motion disabled');
+        trackEvent('fd_setting_change', { setting: 'reduced_motion', value: next });
       });
     });
 

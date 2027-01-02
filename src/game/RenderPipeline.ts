@@ -55,6 +55,7 @@ export class RenderPipeline {
   private postMat: THREE.ShaderMaterial;
   private tier: QualityTier = 'balanced';
   private resolutionScale = 1.0;
+  private directFallback = false;
   private lastWidth = 1;
   private lastHeight = 1;
   public readonly capabilities: BackendCapabilities;
@@ -66,7 +67,9 @@ export class RenderPipeline {
     this.lastHeight = Math.max(1, height);
 
     const rtType = resolveRenderTargetType(renderer);
-    const pr = Math.min(window.devicePixelRatio || 1, 2) * this.resolutionScale;
+    const isCoarse = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+    const maxPr = isCoarse ? 1.5 : 2;
+    const pr = Math.min(window.devicePixelRatio || 1, maxPr) * this.resolutionScale;
     const rw = Math.max(1, Math.floor(this.lastWidth * pr));
     const rh = Math.max(1, Math.floor(this.lastHeight * pr));
 
@@ -146,6 +149,8 @@ export class RenderPipeline {
         uBloomStrength: { value: 0.50 },
         uOverdrive: { value: 0 },
         uBeat: { value: 0 },
+        uHitFlash: { value: 0 },
+        uReducedMotion: { value: 0 },
       },
     });
     this.postQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.postMat);
@@ -161,7 +166,7 @@ export class RenderPipeline {
   }
 
   public setResolutionScale(scale: number): void {
-    const clamped = Math.max(0.65, Math.min(1.0, scale));
+    const clamped = Math.max(0.55, Math.min(1.0, scale));
     if (Math.abs(clamped - this.resolutionScale) < 0.04) return;
     this.resolutionScale = clamped;
     this.resize(this.lastWidth, this.lastHeight);
@@ -169,6 +174,16 @@ export class RenderPipeline {
 
   public getResolutionScale(): number {
     return this.resolutionScale;
+  }
+
+  public setDirectFallback(enabled: boolean): void {
+    if (this.directFallback === enabled) return;
+    this.directFallback = enabled;
+    this.renderer.toneMapping = enabled ? THREE.ACESFilmicToneMapping : THREE.NoToneMapping;
+  }
+
+  public isDirectFallback(): boolean {
+    return this.directFallback;
   }
 
   public resize(width: number, height: number): void {
@@ -187,15 +202,17 @@ export class RenderPipeline {
   public render(
     scene: THREE.Scene,
     camera: THREE.Camera,
-    params: { time: number; blurStrength: number; overdrive: number; beat: number }
+    params: { time: number; blurStrength: number; overdrive: number; beat: number; hitFlash?: number; reducedMotion?: boolean }
   ): void {
     this.postMat.uniforms.uTime.value = params.time;
     this.postMat.uniforms.uBlurStrength.value = this.tier === 'low' ? 0 : params.blurStrength;
     this.postMat.uniforms.uOverdrive.value = params.overdrive;
     this.postMat.uniforms.uBeat.value = params.beat;
+    this.postMat.uniforms.uHitFlash.value = params.hitFlash ?? 0;
+    this.postMat.uniforms.uReducedMotion.value = params.reducedMotion ? 1.0 : 0.0;
 
-    // Fast direct path on Low tier skips offscreen render targets for max mobile FPS
-    if (this.tier === 'low') {
+    // Fast direct path on Low tier or auto-DRS fallback skips offscreen FBOs for max mobile FPS
+    if (this.tier === 'low' || this.directFallback) {
       this.renderer.setRenderTarget(null);
       this.renderer.render(scene, camera);
       return;
