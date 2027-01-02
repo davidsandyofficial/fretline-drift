@@ -1,7 +1,7 @@
 import type { SongId, SongTrack } from './types';
 
 export const APP_CONFIG = {
-  version: '2.0.0',
+  version: '2.1.0',
   title: 'Fretline Drift',
   brandName: 'Sandy Music Lab',
   brandUrl: 'https://sandymusiclab.com',

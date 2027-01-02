@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.1.0] - 2027-01-01
+
+### Changed
+- **Game-feel polish:** spring-damper pick movement and elastic squash-and-stretch on hits; a short bloom and vignette lift on Perfect hits and chord strums, limited to fewer than 3 flashes per second.
+- **Reduced motion:** camera shake and beat bob now respect Reduced Motion; the Reduced Motion toggle is also in the Pause menu and is remembered.
+- **Performance:** faster adaptive resolution scaling with an automatic direct-render fallback on slow devices, and a lower pixel-ratio cap on touch devices.
+- **Spatial audio:** stereo panning now spans the lanes symmetrically in 4-lane mode as well as 6-string mode.
+- **Delivery:** the Real Guitar (Mic) engine loads only when Mic mode is used. Mic mode stays on-device; no audio leaves the browser.
+
+### Added
+- Automated headless playtest: npm run playtest.
+
 ## [2.0.0] - 2026-12-27
 
 ### Added
